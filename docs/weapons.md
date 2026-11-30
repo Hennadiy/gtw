@@ -155,7 +155,10 @@ saved.
   - `avatar`: both hands on the weapon, which points exactly where it is
     aimed, at several pitches and speeds;
   - `save`: weapons round-trip, version 1 saves still load, bad records are
-    rejected.
+    rejected;
+  - `audio`: a rifle shot, footsteps, voices, a reload and a bullet hit are
+    heard with the aircraft not live (`p.live = 0`), are not faded by the
+    parked aircraft's distance, and fall silent with the ground mix.
 - `cargo test --test gtw_smoke` runs `--firefight` headless on flat ground.
   The script takes the rifle to the nearest car (or puts a standing one down
   if there is none), fires until it catches fire and goes up, then fires a

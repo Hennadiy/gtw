@@ -492,6 +492,9 @@ enum Bus {
     Struct,
     /// the aircraft's outside noises: full outside, dulled inside
     Mid,
+    /// the ground's own sounds, placed about the camera: heard wherever the
+    /// ground mix is live, and not faded or muffled as part of the aircraft
+    Ground,
 }
 
 /// A one-shot sound: a gliding tone, gliding filtered noise, and pulses
@@ -1868,7 +1871,7 @@ impl Synth {
                 }
                 // A scuff: a soft body thump under a burst of ground noise. Hard
                 // ground clicks bright and short, grass and sand are dull.
-                let v = Voice::new(0.16, pan, Bus::Mid)
+                let v = Voice::new(0.16, pan, Bus::Ground)
                     .tone(55.0 + 95.0 * t.thump, 42.0, 0.20 * g * t.thump, 0.035)
                     .noise(600.0 + 2400.0 * t.bright, 380.0, 0.9, 0.26 * g * t.gain, 0.042);
                 self.push(v);
@@ -1883,7 +1886,7 @@ impl Synth {
                         // A short formant-ish murmur: low voiced tone under a
                         // little breath, quiet enough to sit under the traffic.
                         let f = r.range(155.0, 230.0);
-                        let v = Voice::new(r.range(0.28, 0.48), pan, Bus::Mid)
+                        let v = Voice::new(r.range(0.28, 0.48), pan, Bus::Ground)
                             .tone(f, f * r.range(0.78, 0.95), 0.055 * g, 0.15)
                             .res([f * 2.6, f * 4.1], [7.0, 9.0], [0.028 * g, 0.018 * g])
                             .noise(900.0, 550.0, 1.4, 0.035 * g, 0.04);
@@ -1892,7 +1895,7 @@ impl Synth {
                     VoiceKind::Scream => {
                         // A rising, falling cry over a breathy rasp.
                         let f = r.range(520.0, 760.0);
-                        let v = Voice::new(r.range(0.55, 0.85), pan, Bus::Mid)
+                        let v = Voice::new(r.range(0.55, 0.85), pan, Bus::Ground)
                             .tone(f, f * 0.55, 0.20 * g, 0.05)
                             .res([r.range(1200.0, 1800.0), r.range(2400.0, 3200.0)], [9.0, 11.0], [0.12 * g, 0.07 * g])
                             .noise(2600.0, 1400.0, 0.8, 0.16 * g, 0.06)
@@ -1903,7 +1906,7 @@ impl Synth {
                         // Two shouted syllables, farther away than a scream.
                         let f = r.range(300.0, 390.0);
                         for (k, amp) in [(0.0, 1.0), (0.19, 0.8)] {
-                            let v = Voice::new(0.38, pan, Bus::Mid)
+                            let v = Voice::new(0.38, pan, Bus::Ground)
                                 .delay(k)
                                 .tone(f, f * 0.82, 0.12 * g * amp, 0.05)
                                 .res([f * 2.2, f * 3.3], [8.0, 10.0], [0.07 * g * amp, 0.04 * g * amp])
@@ -1923,21 +1926,21 @@ impl Synth {
                 // Two reedy notes a little apart, as a small car's horn.
                 let pn = r.range(-0.05, 0.05);
                 for f in [415.0, 520.0] {
-                    let v = Voice::new(0.75, pn, Bus::Mid).tone(f, f, 0.16 * s, 0.7).noise(f, f, 0.8, 0.05 * s, 0.5);
+                    let v = Voice::new(0.75, pn, Bus::Ground).tone(f, f, 0.16 * s, 0.7).noise(f, f, 0.8, 0.05 * s, 0.5);
                     self.push(v);
                 }
             }
             Event::Crash(s) => {
                 let s = s.clamp(0.2, 2.0);
                 let pn = r.range(-0.5, 0.5);
-                let body = Voice::new(0.85, pn, Bus::Mid)
+                let body = Voice::new(0.85, pn, Bus::Ground)
                     .strike(0.9 * s)
                     .res([r.range(700.0, 1100.0), r.range(2200.0, 3200.0)], [4.0, 5.0], [0.32, 0.2])
                     .pulses(95.0, 18.0, true, 0.55 * s)
                     .noise(3200.0, 650.0, 0.7, 1.2 * s, 0.18)
                     .tone(78.0, 38.0, 0.55 * s, 0.11);
                 // Glass and trim letting go over the top.
-                let glass = Voice::new(0.55, -pn, Bus::Mid).noise(5600.0, 3200.0, 0.9, 0.32 * s, 0.14).pulses(1900.0, 240.0, true, 0.18 * s);
+                let glass = Voice::new(0.55, -pn, Bus::Ground).noise(5600.0, 3200.0, 0.9, 0.32 * s, 0.14).pulses(1900.0, 240.0, true, 0.18 * s);
                 for v in [body, glass] {
                     self.push(v);
                 }
@@ -1963,13 +1966,13 @@ impl Synth {
                 let n = near.clamp(0.0, 1.0);
                 // The crack: a hard, bright transient with a short ring of the
                 // action; far away only the low thump and its echo arrive.
-                let crack = Voice::new(0.32, pan, Bus::Mid)
+                let crack = Voice::new(0.32, pan, Bus::Ground)
                     .strike(1.1 * g * (0.3 + 0.7 * n))
                     .noise(5200.0 * (0.35 + 0.65 * n), 900.0, 0.7, 1.5 * g * (0.4 + 0.6 * n), 0.03 + 0.05 * (1.0 - n))
                     .tone(120.0, 48.0, 0.75 * g, 0.05)
                     .res([r.range(1500.0, 1900.0), r.range(3300.0, 4100.0)], [6.0, 7.0], [0.10 * n, 0.06 * n]);
                 // The tail: the report rolling back off the street.
-                let tail = Voice::new(0.9, -pan * 0.5, Bus::Mid).delay(r.range(0.04, 0.09)).noise(900.0, 260.0, 0.5, 0.35 * g, 0.28).tone(70.0, 40.0, 0.18 * g, 0.2);
+                let tail = Voice::new(0.9, -pan * 0.5, Bus::Ground).delay(r.range(0.04, 0.09)).noise(900.0, 260.0, 0.5, 0.35 * g, 0.28).tone(70.0, 40.0, 0.18 * g, 0.2);
                 for v in [crack, tail] {
                     self.push(v);
                 }
@@ -1980,8 +1983,8 @@ impl Synth {
                     return;
                 }
                 // The kick out of the tube, then the motor's tearing hiss going away.
-                let pop = Voice::new(0.4, pan, Bus::Mid).strike(1.2 * g).tone(85.0, 38.0, 1.1 * g, 0.09).noise(2200.0, 500.0, 0.6, 1.6 * g, 0.06);
-                let motor = Voice::new(1.5, pan, Bus::Mid).delay(0.03).noise(3600.0, 900.0, 0.8, 1.0 * g, 0.55).pulses(150.0, 60.0, true, 0.3 * g);
+                let pop = Voice::new(0.4, pan, Bus::Ground).strike(1.2 * g).tone(85.0, 38.0, 1.1 * g, 0.09).noise(2200.0, 500.0, 0.6, 1.6 * g, 0.06);
+                let motor = Voice::new(1.5, pan, Bus::Ground).delay(0.03).noise(3600.0, 900.0, 0.8, 1.0 * g, 0.55).pulses(150.0, 60.0, true, 0.3 * g);
                 for v in [pop, motor] {
                     self.push(v);
                 }
@@ -1993,10 +1996,10 @@ impl Synth {
                 }
                 let v = if metal {
                     // A sharp tick and a short ring of sheet metal.
-                    Voice::new(0.3, pan, Bus::Mid).strike(0.6 * g).res([r.range(1800.0, 2600.0), r.range(4200.0, 5600.0)], [18.0, 22.0], [0.22 * g, 0.12 * g]).noise(6000.0, 3000.0, 1.0, 0.35 * g, 0.02)
+                    Voice::new(0.3, pan, Bus::Ground).strike(0.6 * g).res([r.range(1800.0, 2600.0), r.range(4200.0, 5600.0)], [18.0, 22.0], [0.22 * g, 0.12 * g]).noise(6000.0, 3000.0, 1.0, 0.35 * g, 0.02)
                 } else {
                     // A dull smack with a spit of grit.
-                    Voice::new(0.2, pan, Bus::Mid).tone(r.range(160.0, 240.0), 90.0, 0.30 * g, 0.03).noise(3800.0, 1500.0, 0.8, 0.40 * g, 0.04)
+                    Voice::new(0.2, pan, Bus::Ground).tone(r.range(160.0, 240.0), 90.0, 0.30 * g, 0.03).noise(3800.0, 1500.0, 0.8, 0.40 * g, 0.04)
                 };
                 self.push(v);
             }
@@ -2004,13 +2007,13 @@ impl Synth {
                 let s = s.clamp(0.1, 1.5);
                 // Out, in, and the bolt or the latch going home.
                 for (k, f, a) in [(0.0, 900.0, 0.5), (0.45, 1200.0, 0.7), (0.9, 700.0, 0.9)] {
-                    let v = Voice::new(0.12, 0.15, Bus::Mid).delay(k).strike(0.35 * s * a).res([f, f * 2.3], [12.0, 14.0], [0.09 * s * a, 0.05 * s * a]).noise(4500.0, 2500.0, 1.0, 0.15 * s * a, 0.015);
+                    let v = Voice::new(0.12, 0.15, Bus::Ground).delay(k).strike(0.35 * s * a).res([f, f * 2.3], [12.0, 14.0], [0.09 * s * a, 0.05 * s * a]).noise(4500.0, 2500.0, 1.0, 0.15 * s * a, 0.015);
                     self.push(v);
                 }
             }
             Event::DryFire(s) => {
                 let s = s.clamp(0.1, 1.5);
-                let v = Voice::new(0.08, 0.1, Bus::Mid).strike(0.25 * s).res([2100.0, 4800.0], [14.0, 16.0], [0.07 * s, 0.04 * s]);
+                let v = Voice::new(0.08, 0.1, Bus::Ground).strike(0.25 * s).res([2100.0, 4800.0], [14.0, 16.0], [0.07 * s, 0.04 * s]);
                 self.push(v);
             }
             Event::Chute(s) => {
@@ -2173,17 +2176,26 @@ impl Iterator for Synth {
         let w = self.wind.sample(&p, rng);
         let b = self.body.sample(&p, rng);
         let (mut sl, mut sr, mut ml, mut mr) = (b[0], b[1], b[2], b[3]);
+        // (the ground's own one-shots: kept out of the aircraft's mix)
+        let (mut gl, mut gr) = (0.0, 0.0);
         let mut i = 0;
         while i < self.voices.len() {
             let v = &mut self.voices[i];
             let y = v.sample(rng);
             let (l, r) = pan(y, v.pan);
-            if v.bus == Bus::Struct {
-                sl += l;
-                sr += r;
-            } else {
-                ml += l;
-                mr += r;
+            match v.bus {
+                Bus::Struct => {
+                    sl += l;
+                    sr += r;
+                }
+                Bus::Ground => {
+                    gl += l;
+                    gr += r;
+                }
+                Bus::Mid => {
+                    ml += l;
+                    mr += r;
+                }
             }
             if v.done() {
                 self.voices.swap_remove(i);
@@ -2256,9 +2268,16 @@ impl Iterator for Synth {
         r += alarm;
         // The ground: the player's car, nearby traffic, and their tyres. Silent
         // in flight and in the menus, so the aircraft mix above is untouched.
-        let (gl, gr) = self.ground.sample(&self.world_audio, rng);
-        l += gl;
-        r += gr;
+        let (car_l, car_r) = self.ground.sample(&self.world_audio, rng);
+        l += car_l;
+        r += car_r;
+        // The ground's one-shots (footsteps, voices, horns, crashes and the
+        // player's weapons) are already placed about the camera. They are not
+        // the aircraft's to fade with its distance or mute when it is not
+        // flying, so they follow the ground mix instead.
+        let gv = self.world_audio.live.clamp(0.0, 1.0);
+        l += gl * gv;
+        r += gr * gv;
 
         #[cfg(test)]
         for (m, v) in self.meter.iter_mut().zip([ex, prop, mech, w[0], w[2], sl, ml, il - w[2] - sl, alarm, l]) {
@@ -2402,12 +2421,46 @@ mod tests {
         assert!(x.iter().all(|v| *v == 0.0), "live = 0 keeps the ground out of the mix");
     }
 
+    /// RMS of the ground's one-shots on foot, with the aircraft `dist` away
+    /// and the ground mix either live (1) or not (0).
+    fn ground_sounds(dist: f32, live: f32) -> f32 {
+        let shared = Arc::new(Shared::default());
+        // Not flying: the aircraft's own mix is silent, as it is on foot.
+        let p = Params { live: 0.0, master: 1.0, dist, ..Default::default() };
+        *shared.params.lock() = p;
+        let mut s = Synth::new(shared.clone());
+        s.p = p;
+        *shared.world.lock() = Arc::new(WorldAudio { cam: DVec3::ZERO, right: DVec3::X, car: None, traffic: Vec::new(), live, wind: 0.0, crowd: 0.0 });
+        for _ in 0..RATE {
+            s.next();
+        }
+        shared.events.lock().extend([
+            Event::Gunshot { gain: 1.0, pan: 0.2, near: 1.0 },
+            Event::Footstep { surface: Surface::Asphalt, gain: 1.0, pan: 0.0 },
+            Event::Voice { kind: VoiceKind::Scream, gain: 1.0, pan: -0.3 },
+            Event::Reload(1.0),
+            Event::BulletHit { metal: false, gain: 1.0, pan: 0.0 },
+            Event::DryFire(1.0),
+        ]);
+        let x: Vec<[f32; 2]> = (0..RATE / 2).map(|_| [s.next().unwrap(), s.next().unwrap()]).collect();
+        rms(&x)
+    }
+
+    #[test]
+    fn ground_shots_footsteps_and_voices_are_heard_on_foot() {
+        let near = ground_sounds(16.0, 1.0);
+        let far = ground_sounds(600.0, 1.0);
+        assert!(near > 0.005, "the rifle, steps and voices are audible on foot: {near}");
+        assert!((near - far).abs() < near * 0.02, "the parked aircraft's distance does not fade them: near {near}, far {far}");
+        assert_eq!(ground_sounds(16.0, 0.0), 0.0, "outside the ground mix (menus, crashed) they are silent");
+    }
+
     #[test]
     fn pedestrian_voices_and_a_crowd_bed_are_audible() {
         let shared = Arc::new(Shared::default());
         *shared.params.lock() = Params { live: 1.0, master: 1.0, ..Default::default() };
         let mut s = Synth::new(shared.clone());
-        s.world_audio = Arc::new(WorldAudio { cam: DVec3::ZERO, right: DVec3::X, car: None, traffic: Vec::new(), live: 1.0, wind: 0.0, crowd: 0.9 });
+        *shared.world.lock() = Arc::new(WorldAudio { cam: DVec3::ZERO, right: DVec3::X, car: None, traffic: Vec::new(), live: 1.0, wind: 0.0, crowd: 0.9 });
         let mut quiet = Vec::new();
         for _ in 0..RATE / 2 {
             quiet.push(s.next().unwrap());
