@@ -146,6 +146,8 @@ pub enum Event {
     Missile(f32),
     /// a footstep: the ground it landed on, its distance gain and stereo pan
     Footstep { surface: Surface, gain: f32, pan: f32 },
+    /// a pedestrian's voice: chatter, a scream or a call for help
+    Voice { kind: VoiceKind, gain: f32, pan: f32 },
     /// a car body or tyre scraping the ground (strength)
     Scrape(f32),
     /// a car horn (strength)
@@ -154,6 +156,17 @@ pub enum Event {
     Crash(f32),
     /// a parachute catching the air (strength)
     Chute(f32),
+}
+
+/// The kind of pedestrian voice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceKind {
+    /// a short word or two between people
+    Chatter,
+    /// a scream at an impact or a shot
+    Scream,
+    /// a shouted call for help
+    Call,
 }
 
 /// The most nearby traffic engines that are mixed at once.
@@ -207,6 +220,8 @@ pub struct WorldAudio {
     /// Airspeed of the wind past the player's ears while freefalling or under
     /// canopy (m/s); 0 on the ground and in flight.
     pub wind: f32,
+    /// Crowd murmur around the listener, 0..1.
+    pub crowd: f32,
 }
 
 /// Distance gain and stereo pan for a sound at `pos`, heard at `cam` with the
@@ -1213,6 +1228,8 @@ struct Ground {
     car_mod: Slow,
     knock: Bq,
     wind: Bq,
+    crowd: Bq,
+    crowd_ph: f32,
     slots: [TrafficSlot; MAX_TRAFFIC_VOICES],
     traffic_ph: [f32; MAX_TRAFFIC_VOICES],
     traffic_lp: [Bq; MAX_TRAFFIC_VOICES],
@@ -1230,6 +1247,8 @@ impl Ground {
             car_mod: Slow::default(),
             knock: Bq::new(Bq::ring, 1300.0, 7.0),
             wind: Bq::new(Bq::bp, 900.0, 0.55),
+            crowd: Bq::new(Bq::bp, 620.0, 0.7),
+            crowd_ph: 0.0,
             slots: [TrafficSlot::default(); MAX_TRAFFIC_VOICES],
             traffic_ph: [0.0; MAX_TRAFFIC_VOICES],
             traffic_lp: [Bq::new(Bq::lp, 340.0, 0.9); MAX_TRAFFIC_VOICES],
@@ -1322,6 +1341,15 @@ impl Ground {
             let (a, b) = pan(y, slot.pan);
             l += a * slot.gain;
             r += b * slot.gain;
+        }
+        // A nearby crowd: an undifferentiated murmur with a slow ebb and flow.
+        if w.crowd > 0.001 {
+            self.crowd_ph = (self.crowd_ph + (0.13 + 0.19 * w.crowd) * DT).fract();
+            let swell = 0.55 + 0.45 * (TAU * self.crowd_ph).sin();
+            let m = self.crowd.run(rng.f()) * w.crowd * swell * 0.11;
+            let h = (TAU * self.crowd_ph * 37.0).sin() * w.crowd * 0.008;
+            l += m + h;
+            r += m * 0.92 + h;
         }
         // Air rushing past the ears: freefall, then the gentler rush under
         // canopy. The body's own speed sets it.
@@ -1834,6 +1862,46 @@ impl Synth {
                     .noise(600.0 + 2400.0 * t.bright, 380.0, 0.9, 0.26 * g * t.gain, 0.042);
                 self.push(v);
             }
+            Event::Voice { kind, gain, pan } => {
+                let g = gain.clamp(0.0, 1.0);
+                if g <= 0.001 {
+                    return;
+                }
+                match kind {
+                    VoiceKind::Chatter => {
+                        // A short formant-ish murmur: low voiced tone under a
+                        // little breath, quiet enough to sit under the traffic.
+                        let f = r.range(155.0, 230.0);
+                        let v = Voice::new(r.range(0.28, 0.48), pan, Bus::Mid)
+                            .tone(f, f * r.range(0.78, 0.95), 0.055 * g, 0.15)
+                            .res([f * 2.6, f * 4.1], [7.0, 9.0], [0.028 * g, 0.018 * g])
+                            .noise(900.0, 550.0, 1.4, 0.035 * g, 0.04);
+                        self.push(v);
+                    }
+                    VoiceKind::Scream => {
+                        // A rising, falling cry over a breathy rasp.
+                        let f = r.range(520.0, 760.0);
+                        let v = Voice::new(r.range(0.55, 0.85), pan, Bus::Mid)
+                            .tone(f, f * 0.55, 0.20 * g, 0.05)
+                            .res([r.range(1200.0, 1800.0), r.range(2400.0, 3200.0)], [9.0, 11.0], [0.12 * g, 0.07 * g])
+                            .noise(2600.0, 1400.0, 0.8, 0.16 * g, 0.06)
+                            .pulses(190.0, 90.0, true, 0.08 * g);
+                        self.push(v);
+                    }
+                    VoiceKind::Call => {
+                        // Two shouted syllables, farther away than a scream.
+                        let f = r.range(300.0, 390.0);
+                        for (k, amp) in [(0.0, 1.0), (0.19, 0.8)] {
+                            let v = Voice::new(0.38, pan, Bus::Mid)
+                                .delay(k)
+                                .tone(f, f * 0.82, 0.12 * g * amp, 0.05)
+                                .res([f * 2.2, f * 3.3], [8.0, 10.0], [0.07 * g * amp, 0.04 * g * amp])
+                                .noise(1500.0, 900.0, 1.0, 0.04 * g * amp, 0.04);
+                            self.push(v);
+                        }
+                    }
+                }
+            }
             Event::Scrape(s) => {
                 let s = s.clamp(0.1, 2.0);
                 let v = Voice::new(0.42, r.range(-0.45, 0.45), Bus::Mid).noise(2800.0, 1100.0, 0.8, 0.8 * s, 0.16).tone(92.0, 58.0, 0.16 * s, 0.09);
@@ -2259,9 +2327,34 @@ mod tests {
             traffic: vec![Emitter { pos: DVec3::new(5.0, 0.0, 0.0), kind: EmitterKind::Traffic, speed: 12.0, load: 1.0 }],
             live: 0.0,
             wind: 50.0,
+            crowd: 1.0,
         });
         let x: Vec<f32> = (0..RATE).map(|_| s.next().unwrap()).collect();
         assert!(x.iter().all(|v| *v == 0.0), "live = 0 keeps the ground out of the mix");
+    }
+
+    #[test]
+    fn pedestrian_voices_and_a_crowd_bed_are_audible() {
+        let shared = Arc::new(Shared::default());
+        *shared.params.lock() = Params { live: 1.0, master: 1.0, ..Default::default() };
+        let mut s = Synth::new(shared.clone());
+        s.world_audio = Arc::new(WorldAudio { cam: DVec3::ZERO, right: DVec3::X, car: None, traffic: Vec::new(), live: 1.0, wind: 0.0, crowd: 0.9 });
+        let mut quiet = Vec::new();
+        for _ in 0..RATE / 2 {
+            quiet.push(s.next().unwrap());
+        }
+        shared.events.lock().extend([
+            Event::Voice { kind: VoiceKind::Chatter, gain: 1.0, pan: -0.5 },
+            Event::Voice { kind: VoiceKind::Scream, gain: 1.0, pan: 0.5 },
+            Event::Voice { kind: VoiceKind::Call, gain: 1.0, pan: 0.0 },
+        ]);
+        let mut loud = Vec::new();
+        for _ in 0..RATE / 2 {
+            loud.push(s.next().unwrap());
+        }
+        let energy = |x: &[f32]| x.iter().map(|v| v * v).sum::<f32>();
+        assert!(loud.iter().all(|v| v.is_finite()));
+        assert!(energy(&loud) > energy(&quiet), "the voices and crowd add sound");
     }
 
     #[test]
