@@ -62,6 +62,7 @@ mod vfrmap;
 mod padmap;
 mod padui;
 mod pave;
+mod pedestrians;
 mod photonight;
 mod relight;
 mod rain;
@@ -605,6 +606,9 @@ struct Args {
     flat: bool,
     /// --carjack: take a traffic car and get out again, for the smoke run
     carjack: bool,
+    /// --crowd-check: run the deterministic pedestrian navigation/impact/
+    /// gunfire check headless and exit (see `pedestrians::self_check`)
+    crowd_check: bool,
     /// --bailout SECONDS: leave the aircraft in flight after this long, for
     /// the smoke run and scripted checks
     bailout: Option<f64>,
@@ -615,7 +619,7 @@ struct Args {
     no_save: bool,
 }
 
-const CLI_USAGE: &str = "gtw [--version] [--menu | --no-menu] [--start foot|car|plane] [--flat] [--carjack] [--bailout SECONDS] [--car-bailout SECONDS] [--no-save] [--menu-screen main|fly|aircraft|settings] [--menu-view LAT,LON,ALT_M] [--hangar mine|download[:FOLDER]] [--place \"city or address\"] [--lat D --lon D] [--alt M | --agl M] [--heading DEG] [--speed KT] [--time HOURS] [--time-rate X] [--day 0..364] [--clouds 0..1] [--storms 0..1] [--alto 0..1] [--wind KT,FROM_DEG] [--haze 0.2..40] [--rain 0..1] [--rain-at KM,BEARING] [--wet 0..1] [--birds off|low|medium|high] [--flock gull|crow|starling|buzzard|goose,KM[,BEARING[,AGL_M]]] [--snow auto|off|always] [--weather [clear|fair|hazy|overcast|windy|storm]] [--storm-at KM,BEARING[,RADIUS_KM][,shower|thunder|severe|supercell]] [--squall-at KM,BEARING[,LENGTH_KM]] [--strike cg|ic,KM,BEARING@SECONDS] [--flight-menu SECONDS] [--pause-menu flight|places|radio|weather|game|settings[:SECTION]|controls|failures[@SECONDS]] [--settings general|graphics|sound|camera|controls|map] [--airport CODE [--runway 28L] [--approach]] [--aircraft KEY] [--max-zoom 8..19] [--cockpit | --tail-view] [--fov DEG] [--no-vsync] [--no-taa] [--graphics very-low|low|medium|high|ultra] [--storm-quality low|medium|high|ultra] [--contrails | --no-contrails] [--dynamic FPS] [--render-scale 0.35..2] [--upscaler bilinear|fsr1|fsr3|fsr4] [--fsr4-install] [--headless] [--minimap plan|satellite] [--minimap-up north|heading] [--full-map] [--fps-log] [--bench SECONDS] [--mute] [--lang CODE] [--fuel 0..1] [--cold] [--arcade] [--mcp | --no-mcp] [--mcp-port PORT] [--offline] [--imagery URL_TEMPLATE] [--google | --no-google] [--photoreal | --no-photoreal] [--photo-detail low|medium|high|ultra] [--no-pave] [--google-key KEY] [--hold SECONDS] [--no-scenery] [--surface-probe LAT,LON] [--livery N] [--still] [--boost-at SECONDS] [--stage-at SECONDS] [--engines GROUP] [--ship] [--damage ...]";
+const CLI_USAGE: &str = "gtw [--version] [--menu | --no-menu] [--start foot|car|plane] [--flat] [--carjack] [--crowd-check] [--bailout SECONDS] [--car-bailout SECONDS] [--no-save] [--menu-screen main|fly|aircraft|settings] [--menu-view LAT,LON,ALT_M] [--hangar mine|download[:FOLDER]] [--place \"city or address\"] [--lat D --lon D] [--alt M | --agl M] [--heading DEG] [--speed KT] [--time HOURS] [--time-rate X] [--day 0..364] [--clouds 0..1] [--storms 0..1] [--alto 0..1] [--wind KT,FROM_DEG] [--haze 0.2..40] [--rain 0..1] [--rain-at KM,BEARING] [--wet 0..1] [--birds off|low|medium|high] [--flock gull|crow|starling|buzzard|goose,KM[,BEARING[,AGL_M]]] [--snow auto|off|always] [--weather [clear|fair|hazy|overcast|windy|storm]] [--storm-at KM,BEARING[,RADIUS_KM][,shower|thunder|severe|supercell]] [--squall-at KM,BEARING[,LENGTH_KM]] [--strike cg|ic,KM,BEARING@SECONDS] [--flight-menu SECONDS] [--pause-menu flight|places|radio|weather|game|settings[:SECTION]|controls|failures[@SECONDS]] [--settings general|graphics|sound|camera|controls|map] [--airport CODE [--runway 28L] [--approach]] [--aircraft KEY] [--max-zoom 8..19] [--cockpit | --tail-view] [--fov DEG] [--no-vsync] [--no-taa] [--graphics very-low|low|medium|high|ultra] [--storm-quality low|medium|high|ultra] [--contrails | --no-contrails] [--dynamic FPS] [--render-scale 0.35..2] [--upscaler bilinear|fsr1|fsr3|fsr4] [--fsr4-install] [--headless] [--minimap plan|satellite] [--minimap-up north|heading] [--full-map] [--fps-log] [--bench SECONDS] [--mute] [--lang CODE] [--fuel 0..1] [--cold] [--arcade] [--mcp | --no-mcp] [--mcp-port PORT] [--offline] [--imagery URL_TEMPLATE] [--google | --no-google] [--photoreal | --no-photoreal] [--photo-detail low|medium|high|ultra] [--no-pave] [--google-key KEY] [--hold SECONDS] [--no-scenery] [--surface-probe LAT,LON] [--livery N] [--still] [--boost-at SECONDS] [--stage-at SECONDS] [--engines GROUP] [--ship] [--damage ...]";
 
 fn parse_args() -> Args {
     let v: Vec<String> = std::env::args().skip(1).collect();
@@ -728,6 +732,7 @@ fn parse_args_from(v: &[String]) -> Result<Args, String> {
         start: None,
         flat: false,
         carjack: false,
+        crowd_check: false,
         bailout: None,
         car_bailout: None,
         no_save: false,
@@ -829,6 +834,10 @@ fn parse_args_from(v: &[String]) -> Result<Args, String> {
             }
             "--carjack" => {
                 a.carjack = true;
+                used = 1;
+            }
+            "--crowd-check" => {
+                a.crowd_check = true;
                 used = 1;
             }
             "--bailout" => {
@@ -1718,6 +1727,10 @@ struct Game {
     name_rx: Option<std::sync::mpsc::Receiver<String>>,
     last_click: f64,
     n_cars: usize,
+    /// The player-facing wanted hook fed by crowd witnesses. There is no
+    /// police force in this checkout yet (see `pedestrians::self_check`).
+    crowd_wanted: f32,
+    crowd_wanted_t: f64,
     /// hand-made scenery objects drawn last frame (for the credits)
     n_scenery: usize,
     skyglow: skyglow::SkyGlow,
@@ -2003,6 +2016,8 @@ impl Game {
         debug_assert_eq!(solids.len() as u32, birds::BASE + 30);
         solids.extend(avatar::meshes().iter().cloned());
         debug_assert_eq!(solids.len() as u32, avatar::BASE + avatar::PARTS as u32);
+        solids.extend(pedestrians::far_meshes());
+        debug_assert_eq!(solids.len() as u32, pedestrians::MESH_BASE + pedestrians::FAR_MESHES as u32);
         // The player cars: each model's body then its wheel, for their own
         // moving wheels and damage deformation.
         let player_models = cars::player_models();
@@ -2226,7 +2241,7 @@ impl Game {
             character,
             menu, menu_go: args.menu_go, heading: args.heading.to_radians(), destr: destruct::Destruction::new(secs.to_bits()),
             sheds: damage::Sheds::default(), fx_anchor: plane.pos, fx_shift: DVec3::ZERO, smoke_acc: 0.0, flash: Vec::new(), airport_note: (String::new(), -100.0), weapon_flash: None, damage_spec: args.damage.clone(), wreck_dirty: false, wreck_t: 0.0, wreck_seen: 0.0,
-            start_rx: None, loading: None, name_rx: None, last_click: -10.0, n_cars: 0, n_scenery: 0, skyglow: Default::default(), snowmap: Default::default(), snowtrack: Default::default(), birds: birds::Birds::with_flocks(args.flocks.clone()), birds_level: args.birds, contrails: contrails::Contrails::new(), contrail_draw: contrails::DrawData::default(), bird_insts: 0, bird_shape: ("", birds::Shape::default()), gauges: gauges::Gauges::new(&plane, secs.to_bits()), glass, lightning, rain_field: storm::RainField::default(), cam_rain: 0.0, cam_hail: 0.0, snow_field: storm::RainField::default(), cam_snow: start_snow, cam_blow: 0.0, fresh: snow::Fresh::default(), fresh_line: 0.0, storm_adapt: 0.0, city_adapt: 0.0, city_probe: None, plane, weapons,
+            start_rx: None, loading: None, name_rx: None, last_click: -10.0, n_cars: 0, crowd_wanted: 0.0, crowd_wanted_t: -100.0, n_scenery: 0, skyglow: Default::default(), snowmap: Default::default(), snowtrack: Default::default(), birds: birds::Birds::with_flocks(args.flocks.clone()), birds_level: args.birds, contrails: contrails::Contrails::new(), contrail_draw: contrails::DrawData::default(), bird_insts: 0, bird_shape: ("", birds::Shape::default()), gauges: gauges::Gauges::new(&plane, secs.to_bits()), glass, lightning, rain_field: storm::RainField::default(), cam_rain: 0.0, cam_hail: 0.0, snow_field: storm::RainField::default(), cam_snow: start_snow, cam_blow: 0.0, fresh: snow::Fresh::default(), fresh_line: 0.0, storm_adapt: 0.0, city_adapt: 0.0, city_probe: None, plane, weapons,
             airport_rx: None, hold_spot: None, bench: args.bench.map(Bench::new),
             prefs_lang: args.lang.or(prefs.lang),
             prefs_t: 0.0,
@@ -2357,6 +2372,102 @@ impl Game {
             Mode::Drive => self.vehicle.as_ref().map(|v| world::PlayerPresence { pos: v.pos, driving: true }),
             Mode::Fall => None,
             Mode::Fly | Mode::Menu => None,
+        }
+    }
+
+    /// The player as the crowd sees them: the walking body, or the car's box
+    /// and velocity when driving. Traffic and pedestrians share the world.
+    fn crowd_player(&self) -> Option<world::CrowdPlayer> {
+        match self.mode {
+            Mode::Walk => Some(world::CrowdPlayer { pos: self.character.pos, vel: self.character.vel, half: [character::RADIUS as f64, character::RADIUS as f64], dir: self.character.forward(), on_foot: true }),
+            Mode::Drive => self.vehicle.as_ref().map(|v| {
+                let f = v.forward();
+                world::CrowdPlayer { pos: v.pos, vel: f * v.speed(), half: v.half(), dir: f, on_foot: false }
+            }),
+            _ => None,
+        }
+    }
+
+    /// Step the crowd of the streets around the focus and turn what they did
+    /// into audio, HUD messages, vehicle damage and the wanted/police hook.
+    fn update_crowds(&mut self, dt: f64, focus: DVec3) {
+        let (_, lon, _) = geo::pos_to_lla(focus);
+        let hour = (self.utc + lon.to_degrees() / 15.0).rem_euclid(24.0) as f32;
+        let events = self.world.update_crowds(dt as f32, focus, hour, self.crowd_player());
+        self.handle_crowd_events(&events);
+        if self.real - self.crowd_wanted_t > 30.0 {
+            self.crowd_wanted = 0.0;
+        }
+    }
+
+    fn handle_crowd_events(&mut self, events: &[world::CrowdEvent]) {
+        use world::CrowdEventKind;
+        let right = self.audio_right(self.cam_pos);
+        let mut sounded = 0u8;
+        for e in events {
+            match e.kind {
+                CrowdEventKind::Footstep => {
+                    if sounded < 10 {
+                        sounded += 1;
+                        if let Some(a) = &self.audio {
+                            let (gain, pan) = audio::emitter_gain_pan(self.cam_pos, right, e.pos);
+                            a.event(audio::Event::Footstep { surface: surface::Surface::Concrete, gain, pan });
+                        }
+                    }
+                }
+                CrowdEventKind::Voice(kind) => {
+                    if sounded < 10 {
+                        sounded += 1;
+                        if let Some(a) = &self.audio {
+                            let (gain, pan) = audio::emitter_gain_pan(self.cam_pos, right, e.pos);
+                            let kind = match kind {
+                                pedestrians::Voice::Chatter => audio::VoiceKind::Chatter,
+                                pedestrians::Voice::Scream => audio::VoiceKind::Scream,
+                                pedestrians::Voice::Call => audio::VoiceKind::Call,
+                            };
+                            a.event(audio::Event::Voice { kind, gain, pan });
+                        }
+                    }
+                }
+                CrowdEventKind::Impact { by_player, damage, .. } => {
+                    if by_player {
+                        self.crowd_wanted = (self.crowd_wanted + 0.5).min(5.0);
+                        self.crowd_wanted_t = self.real;
+                        if self.mode == Mode::Drive {
+                            let side = self.vehicle.as_ref().map_or(0.0, |v| v.yaw.sin() as f32);
+                            if let Some(v) = self.vehicle.as_mut() {
+                                v.damage.hurt((damage * 0.012).clamp(0.4, 5.0), side);
+                            }
+                        }
+                        self.status = t!("ground.crowd_hit").into();
+                        self.status_until = self.real + 1.5;
+                    }
+                }
+                CrowdEventKind::Died { by_player, cause, .. } => {
+                    if by_player {
+                        self.crowd_wanted = (self.crowd_wanted + 1.5).min(5.0);
+                        self.crowd_wanted_t = self.real;
+                        self.status = t!("ground.crowd_witnessed").into();
+                        self.status_until = self.real + 3.0;
+                        self.flash.push((t!("ground.crowd_witnessed").to_string(), self.real));
+                        if self.mode == Mode::Drive {
+                            if let Some(v) = self.vehicle.as_mut() {
+                                v.damage.hurt(2.0, 0.0);
+                            }
+                        }
+                    }
+                    let _ = cause;
+                    if let Some(a) = &self.audio {
+                        let (gain, pan) = audio::emitter_gain_pan(self.cam_pos, right, e.pos);
+                        a.event(audio::Event::Voice { kind: audio::VoiceKind::Scream, gain, pan });
+                    }
+                }
+                CrowdEventKind::Witness { by_player: true, .. } => {
+                    self.crowd_wanted = (self.crowd_wanted + 0.5).min(5.0);
+                    self.crowd_wanted_t = self.real;
+                }
+                CrowdEventKind::Witness { by_player: false, .. } => {}
+            }
         }
     }
 
@@ -6468,6 +6579,9 @@ impl Game {
                 if let Some(a) = &self.audio {
                     a.boom(power * (0.2 + 0.8 * near));
                 }
+                // A ground blast startles the crowd; there is no ground weapon
+                // yet, so aircraft ordnance is the live gunfire source.
+                self.world.crowd_gunfire(pos);
                 // The flash lights the aircraft for a moment and, if the hit
                 // is close, gives the airframe a jolt.
                 self.weapon_flash = Some((pos, power, self.real));
@@ -6822,7 +6936,7 @@ impl Game {
                 }
             }
             let fall_wind = self.character.fall.is_some().then(|| self.character.vel.length() as f32).unwrap_or(0.0);
-            a.set_world(audio::WorldAudio { cam, right: self.audio_right(cam), car, traffic, live: if ground_live { 1.0 } else { 0.0 }, wind: fall_wind });
+            a.set_world(audio::WorldAudio { cam, right: self.audio_right(cam), car, traffic, live: if ground_live { 1.0 } else { 0.0 }, wind: fall_wind, crowd: if ground_live { self.world.crowd_level } else { 0.0 } });
         }
     }
 
@@ -7963,6 +8077,11 @@ impl Game {
         crate::gputime::cpu("world.photo3d_stream");
         if dt > 0.0 {
             self.world.update_traffic(dt as f32, focus_abs, self.traffic_presence(in_menu));
+            // Crowds are a ground feature: stream them when the player is on
+            // foot, driving or coming down under a canopy.
+            if !in_menu && (self.mode.ground() || self.mode == Mode::Fall) && !self.crashed {
+                self.update_crowds(dt, focus_abs);
+            }
         }
 
         crate::gputime::cpu("world.traffic_sim");
@@ -8381,6 +8500,7 @@ impl Game {
             let sun_up = geo::enu(cam).2.dot(self.sun_dir());
             self.world.car_instances(cam, cars::activity(local as f32), sun_up, &mut insts, &mut air_lights);
             self.n_cars = insts.len();
+            self.world.pedestrian_instances(cam, local as f32, &mut insts);
             // The player's car: the one being driven, or the one left behind.
             if car_drawn(self.mode) {
                 let driven = self.mode == Mode::Drive && self.vehicle.is_some();
@@ -8992,6 +9112,14 @@ impl Game {
                     t!("ground.third_person")
                 };
                 ui.label(RichText::new(view).font(menu::caption()).color(menu::DIM));
+                if self.crowd_wanted > 0.1 {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(t!("ground.wanted")).font(menu::caption()).color(menu::DIM));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new(format!("{:.1}", self.crowd_wanted)).font(menu::semibold(13.0)).color(menu::BAD));
+                        });
+                    });
+                }
             });
         });
         if self.mode == Mode::Fall {
@@ -10727,6 +10855,15 @@ fn main() -> anyhow::Result<()> {
     let args = parse_args();
     if let Some((lat, lon)) = args.surface_probe {
         return surface_probe(lat, lon, args.offline, args.imagery.clone());
+    }
+    if args.crowd_check {
+        return match pedestrians::self_check() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                eprintln!("crowd-check: {e}");
+                std::process::exit(1);
+            }
+        };
     }
     if args.find_storms {
         let cache = paths::cache().unwrap_or_else(|| PathBuf::from("."));

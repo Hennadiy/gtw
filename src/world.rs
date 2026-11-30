@@ -3,6 +3,7 @@
 use crate::buildings::{self, Footprint, Parked, TreeChunk};
 use crate::cars::{self, Car};
 use crate::geo::{self, TileId};
+use crate::pedestrians::{self, Ped};
 use crate::render::{BuildGpu, DetailDraw, Inst, NearDraw, Renderer, TessCells, TileGpu, TreeDraw, TreeInst, MAX_NEAR};
 use crate::roads::{RoadHit, RoadIndex, RoadNet};
 use crate::trees::{tree_jit, NearCell, TreeDim, Under, CARDS, CARD_RANGE, IMP_DIST, LODS, LOD_JITTER, TREE_SPECIES, VARIANTS};
@@ -49,6 +50,10 @@ struct BTile {
     road_index: RoadIndex,
     cars: Vec<Car>,
     parked: Vec<Parked>,
+    /// The streamed crowd, or `None` until the tile comes into spawn range.
+    peds: Option<Vec<Ped>>,
+    /// The tile's public-space mix, decided once from its streets.
+    district: pedestrians::District,
     trees: Vec<TreeInst>,
     tree_var: Vec<u8>,
     chunks: Vec<TreeChunk>,
@@ -176,6 +181,48 @@ pub struct PlayerPresence {
     pub pos: DVec3,
     /// Walking (traffic brakes inside 12 m) or driving (18 m).
     pub driving: bool,
+}
+
+/// The player's car (or body) as the crowd sees it.
+#[derive(Copy, Clone, Debug)]
+pub struct CrowdPlayer {
+    pub pos: DVec3,
+    pub vel: DVec3,
+    /// Half width and half length of the box (m).
+    pub half: [f64; 2],
+    /// Facing in the planet frame.
+    pub dir: DVec3,
+    pub on_foot: bool,
+}
+
+/// What the crowd saw, for the HUD, audio, vehicle damage and the wanted hook.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum CrowdEventKind {
+    Footstep,
+    Voice(pedestrians::Voice),
+    /// A pedestrian was hit but survived.
+    Impact { cause: pedestrians::Cause, speed: f32, by_player: bool, damage: f32 },
+    /// A pedestrian died.
+    Died { cause: pedestrians::Cause, by_player: bool },
+    /// Someone reported an offence: the police/wanted hook.
+    Witness { cause: pedestrians::Cause, by_player: bool },
+}
+
+/// One crowd event at a point in the planet frame.
+#[derive(Copy, Clone, Debug)]
+pub struct CrowdEvent {
+    pub pos: DVec3,
+    pub kind: CrowdEventKind,
+}
+
+/// A disturbance the crowd reacts to, kept for a few seconds and shared by
+/// the tiles near it.
+#[derive(Copy, Clone, Debug)]
+struct CrowdAlarm {
+    pos: DVec3,
+    kind: pedestrians::AlarmKind,
+    strength: f32,
+    age: f32,
 }
 
 impl PlayerPresence {
@@ -415,6 +462,10 @@ pub struct World {
     photo: Option<Box<crate::tiles3d::Photo>>,
     /// the waves (their CPU copy, so what floats rides what is drawn)
     pub ocean: crate::ocean::Ocean,
+    /// disturbances the crowd is reacting to (gunfire, fatal impacts, police)
+    crowd_alarms: Vec<CrowdAlarm>,
+    /// how loud the nearby crowd murmur is this frame, 0..1
+    pub crowd_level: f32,
     /// the `--carjack` smoke run's synthetic traffic tile, kept from eviction
     test_traffic: Option<TileId>,
 }
@@ -436,7 +487,7 @@ impl Frustum {
 impl World {
     pub fn new(loader: Loader, max_zoom: u8) -> Self {
         let photo = Some(Box::new(crate::tiles3d::Photo::new(loader.src.google.clone(), Some(loader.src.clone()))));
-        Self { photo, flat: None, loader, tiles: HashMap::default(), builds: HashMap::default(), frame: 0, in_flight: 0, max_zoom, lod_k: 0.62, reach_k: 1.0, city_k: 1.0, tile_cap: 700, spare_builds: 12, max_build_jobs: 12, tree_far: 3200.0, tree_imp_k: 1.0, cars: (1.0, 2200.0, 1100.0), buildings_on: true, draw: Vec::new(), draw_shore: Vec::new(), draw_b: Vec::new(), wanted: Vec::new(), in_view: Vec::new(), frustum: None, craters: Vec::new(), tree_dims: Vec::new(), tick: 0, stats: (0, 0, 0), last_update: None, uploads: VecDeque::new(), fields: HashMap::default(), ocean: crate::ocean::Ocean::new(), test_traffic: None }
+        Self { photo, flat: None, loader, tiles: HashMap::default(), builds: HashMap::default(), frame: 0, in_flight: 0, max_zoom, lod_k: 0.62, reach_k: 1.0, city_k: 1.0, tile_cap: 700, spare_builds: 12, max_build_jobs: 12, tree_far: 3200.0, tree_imp_k: 1.0, cars: (1.0, 2200.0, 1100.0), buildings_on: true, draw: Vec::new(), draw_shore: Vec::new(), draw_b: Vec::new(), wanted: Vec::new(), in_view: Vec::new(), frustum: None, craters: Vec::new(), tree_dims: Vec::new(), tick: 0, stats: (0, 0, 0), last_update: None, uploads: VecDeque::new(), fields: HashMap::default(), ocean: crate::ocean::Ocean::new(), crowd_alarms: Vec::new(), crowd_level: 0.0, test_traffic: None }
     }
 
     /// Tiles wanted but not yet asked for (at most 28 are on their way at once).
@@ -1082,7 +1133,7 @@ impl World {
         let car = cars::placed(0, half + 2.8, speed.max(0.0), 0, [0.62, 0.08, 0.05]);
         let road_index = RoadIndex::build(&net, 1024.0, 1.0);
         let radius = (pos - center).length() + 400.0;
-        let tile = BTile { center, radius, gpu: None, footprints: Vec::new(), last_used: self.frame, net, road_index, cars: vec![car], parked: Vec::new(), trees: Vec::new(), tree_var: Vec::new(), chunks: Vec::new(), under: Vec::new(), cells: Vec::new(), near_idx: Vec::new(), ax: [0.0; 4], ay: [0.0; 4], shown: 1.0, mid_t: 1.0, fine_t: 1.0, tall: 0.0 };
+        let tile = BTile { center, radius, gpu: None, footprints: Vec::new(), last_used: self.frame, net, road_index, cars: vec![car], parked: Vec::new(), peds: None, district: pedestrians::District::Rural, trees: Vec::new(), tree_var: Vec::new(), chunks: Vec::new(), under: Vec::new(), cells: Vec::new(), near_idx: Vec::new(), ax: [0.0; 4], ay: [0.0; 4], shown: 1.0, mid_t: 1.0, fine_t: 1.0, tall: 0.0 };
         self.builds.insert(id, BSlot::Ready(Box::new(tile)));
         self.test_traffic = Some(id);
         true
@@ -1411,6 +1462,193 @@ impl World {
                 b.cars.push(c);
             }
         }
+    }
+
+    /// Startle the crowd around a gunshot or explosion (planet frame). This is
+    /// the hook a ground-weapon system calls; aircraft weapons already feed
+    /// their ground blast here.
+    pub fn crowd_gunfire(&mut self, pos: DVec3) {
+        self.add_crowd_alarm(pos, pedestrians::AlarmKind::Gunfire, 1.0);
+    }
+
+    /// A police presence: nearby people stop and watch. There is no police
+    /// force in this checkout; the event is here for the system that adds one.
+    #[allow(dead_code)]
+    pub fn crowd_police(&mut self, pos: DVec3) {
+        self.add_crowd_alarm(pos, pedestrians::AlarmKind::Police, 1.0);
+    }
+
+    fn add_crowd_alarm(&mut self, pos: DVec3, kind: pedestrians::AlarmKind, strength: f32) {
+        if !pos.is_finite() {
+            return;
+        }
+        // One alarm per kind per spot: a burst of shots is one disturbance.
+        if self.crowd_alarms.iter().any(|a| a.kind == kind && (a.pos - pos).length() < 2.0) {
+            return;
+        }
+        if self.crowd_alarms.len() >= 12 {
+            self.crowd_alarms.remove(0);
+        }
+        self.crowd_alarms.push(CrowdAlarm { pos, kind, strength: strength.clamp(0.2, 2.0), age: 0.0 });
+    }
+
+    /// A weapon hit hook: a shot from `pos` along `dir` can hit one pedestrian
+    /// within `radius`. Returns the hit point and whether it was fatal.
+    #[allow(dead_code)]
+    pub fn crowd_weapon_hit(&mut self, pos: DVec3, dir: DVec3, radius: f64, power: f32) -> Option<(DVec3, bool)> {
+        if !pos.is_finite() || !dir.is_finite() || radius <= 0.0 {
+            return None;
+        }
+        for (_id, slot) in self.builds.iter_mut() {
+            let BSlot::Ready(b) = slot else { continue };
+            if (b.center - pos).length() > radius + b.radius {
+                continue;
+            }
+            let Some(peds) = b.peds.as_mut() else { continue };
+            let local = (pos - b.center).as_vec3();
+            let up = b.center.normalize().as_vec3();
+            if let Some((hit, dead)) = pedestrians::weapon_hit(&b.net, peds, local, dir.as_vec3(), radius as f32, power, up) {
+                let at = b.center + hit.as_dvec3();
+                self.add_crowd_alarm(at, pedestrians::AlarmKind::Impact, 1.0);
+                return Some((at, dead));
+            }
+        }
+        None
+    }
+
+    /// Step the crowds of the tiles around the focus, spawn or clear them by
+    /// distance, and drain their events. `hour` is the local hour (0..24), for
+    /// the daily rhythm; `player` is the body or car the crowd gives way to.
+    pub fn update_crowds(&mut self, dt: f32, focus: DVec3, hour: f32, player: Option<CrowdPlayer>) -> Vec<CrowdEvent> {
+        let mut out = Vec::new();
+        if !(dt > 0.0) || !dt.is_finite() || !focus.is_finite() {
+            return out;
+        }
+        let dt = dt.clamp(0.0, 0.25);
+        self.crowd_alarms.retain_mut(|a| {
+            a.age += dt;
+            a.age < 22.0
+        });
+        let alarms = std::mem::take(&mut self.crowd_alarms);
+        let mut near_people = 0usize;
+        for (id, slot) in self.builds.iter_mut() {
+            let BSlot::Ready(b) = slot else { continue };
+            let edge = ((b.center - focus).length() - b.radius).max(0.0);
+            if edge > pedestrians::DESPAWN_DIST {
+                b.peds = None;
+                continue;
+            }
+            if b.peds.is_none() {
+                if edge <= pedestrians::SPAWN_DIST {
+                    let seed = id.x.wrapping_mul(2246822519) ^ id.y.wrapping_mul(3266489917) ^ 0x9e37_79b9;
+                    let mut list = pedestrians::spawn(&b.net, seed);
+                    let keep = (list.len() as f32 * b.district.crowd_scale()).round() as usize;
+                    list.truncate(keep.min(pedestrians::MAX_PER_TILE));
+                    b.peds = Some(list);
+                } else {
+                    continue;
+                }
+            }
+            if edge > pedestrians::SIM_DIST {
+                continue;
+            }
+            let Some(peds) = b.peds.as_mut() else { continue };
+            let up = b.center.normalize().as_vec3();
+            let local_alarms: Vec<pedestrians::Alarm> = alarms
+                .iter()
+                .filter(|a| (a.pos - b.center).length() <= b.radius + 120.0)
+                .map(|a| pedestrians::Alarm { pos: (a.pos - b.center).as_vec3(), kind: a.kind, strength: a.strength })
+                .collect();
+            let local_player = player.filter(|p| (p.pos - b.center).length() <= b.radius + 100.0).map(|p| pedestrians::Player {
+                pos: (p.pos - b.center).as_vec3(),
+                vel: p.vel.as_vec3(),
+                half: [p.half[0] as f32, p.half[1] as f32],
+                dir: p.dir.as_vec3(),
+                on_foot: p.on_foot,
+            });
+            let focus_local = (focus - b.center).as_vec3();
+            let activity = pedestrians::activity(hour, b.district);
+            let step_events = pedestrians::step(&b.net, peds, dt, up, &b.cars, &b.parked, local_player, &local_alarms, self.tick ^ id.x ^ (id.y << 7), focus_local);
+            near_people += peds
+                .iter()
+                .filter(|p| {
+                    if p.state == pedestrians::State::Dead || p.rank > activity {
+                        return false;
+                    }
+                    pedestrians::pose(&b.net, p, up).is_some_and(|q| (b.center + q.pos.as_dvec3() - focus).length() < 60.0)
+                })
+                .count();
+            for e in step_events {
+                match e {
+                    pedestrians::Event::Footstep { pos } => out.push(CrowdEvent { pos: b.center + pos.as_dvec3(), kind: CrowdEventKind::Footstep }),
+                    pedestrians::Event::Voice { pos, kind } => out.push(CrowdEvent { pos: b.center + pos.as_dvec3(), kind: CrowdEventKind::Voice(kind) }),
+                    pedestrians::Event::Impact { pos, cause, speed, by_player } => {
+                        let at = b.center + pos.as_dvec3();
+                        out.push(CrowdEvent { pos: at, kind: CrowdEventKind::Impact { cause, speed, by_player, damage: ((speed - 2.0).max(0.0) * 12.0).min(160.0) } });
+                        self.crowd_alarms.push(CrowdAlarm { pos: at, kind: pedestrians::AlarmKind::Impact, strength: 1.0, age: 0.0 });
+                    }
+                    pedestrians::Event::Died { pos, cause, by_player } => {
+                        let at = b.center + pos.as_dvec3();
+                        out.push(CrowdEvent { pos: at, kind: CrowdEventKind::Died { cause, by_player } });
+                        self.crowd_alarms.push(CrowdAlarm { pos: at, kind: pedestrians::AlarmKind::Impact, strength: 1.0, age: 0.0 });
+                    }
+                    pedestrians::Event::Witness { pos, cause, by_player } => out.push(CrowdEvent { pos: b.center + pos.as_dvec3(), kind: CrowdEventKind::Witness { cause, by_player } }),
+                }
+            }
+        }
+        self.crowd_alarms = alarms;
+        if self.crowd_alarms.len() > 12 {
+            self.crowd_alarms.drain(..self.crowd_alarms.len() - 12);
+        }
+        self.crowd_level = (near_people as f32 / 26.0).clamp(0.0, 1.0);
+        out
+    }
+
+    /// Instances for the crowd: the player's 16-piece avatar rig close up, a
+    /// single far body out to `DRAW_FAR`, and nothing beyond. The time of day
+    /// thins only the far crowd; someone close enough to walk into stays.
+    pub fn pedestrian_instances(&self, cam: DVec3, hour: f32, out: &mut Vec<(u32, Inst)>) -> usize {
+        let start = out.len();
+        for id in &self.draw_b {
+            let Some(BSlot::Ready(b)) = self.builds.get(id) else { continue };
+            let Some(peds) = b.peds.as_ref() else { continue };
+            let d = (b.center - cam).length();
+            if d > pedestrians::DRAW_FAR + b.radius {
+                continue;
+            }
+            let activity = pedestrians::activity(hour, b.district);
+            let up = b.center.normalize().as_vec3();
+            for p in peds {
+                let Some(q) = pedestrians::pose(&b.net, p, up) else { continue };
+                let root = b.center + q.pos.as_dvec3();
+                let d2 = (root - cam).length_squared();
+                // A nearby body is always drawn, even at 3 a.m.: it is the one
+                // the player can bump into. Rank only thins the far crowd.
+                if p.rank > activity && d2 > 65.0 * 65.0 {
+                    continue;
+                }
+                match pedestrians::lod(d2) {
+                    pedestrians::Lod::Near => {
+                        let mut rig = crate::avatar::pose(&crate::avatar::Motion { phase: q.phase, speed: q.speed, forward: q.speed, side: 0.0, time: self.frame as f64 / 60.0 + p.seed as f64, ..Default::default() });
+                        if q.lying > 0.0 {
+                            let rot = glam::Mat4::from_rotation_x(q.lying * std::f32::consts::FRAC_PI_2);
+                            for m in &mut rig.parts {
+                                *m = rot * *m;
+                            }
+                            let low = rig.mesh_low();
+                            let lift = glam::Mat4::from_translation(Vec3::Y * (0.02 - low));
+                            for m in &mut rig.parts {
+                                *m = lift * *m;
+                            }
+                        }
+                        crate::avatar::instances_scaled(cam, root, q.yaw, &rig, q.style, q.scale, out);
+                    }
+                    pedestrians::Lod::Far => pedestrians::far_instance(root, cam, q.yaw, q.style, q.scale, q.lying, out),
+                    pedestrians::Lod::Hidden => {}
+                }
+            }
+        }
+        out.len() - start
     }
 
     /// Instances for every visible moving and parked car; and, at night
@@ -1800,7 +2038,8 @@ impl World {
             let main = bd.cls[0];
             let tall = (0..buildings::HCLASS.len()).find(|&c| main[c] > if c == 0 { 0 } else { main[c - 1] }).map_or(1.0, |c| buildings::HCLASS[c].1);
             let cars = cars::spawn(&bd.net, id.x.wrapping_mul(2246822519) ^ id.y.wrapping_mul(3266489917));
-            self.builds.insert(id, BSlot::Ready(Box::new(BTile { center: bd.center, radius: bd.radius, gpu: Some(gpu), footprints: bd.footprints, last_used: self.frame, net: bd.net, road_index: bd.road_index, cars, parked: bd.parked, trees: bd.trees, tree_var: bd.tree_var, chunks: bd.chunks, under: bd.under, cells: bd.cells, near_idx: bd.near_idx, ax: bd.ax, ay: bd.ay, shown: 0.0, mid_t: 0.0, fine_t: 0.0, tall })));
+            let district = pedestrians::district(&bd.net);
+            self.builds.insert(id, BSlot::Ready(Box::new(BTile { center: bd.center, radius: bd.radius, gpu: Some(gpu), footprints: bd.footprints, last_used: self.frame, net: bd.net, road_index: bd.road_index, cars, parked: bd.parked, peds: None, district, trees: bd.trees, tree_var: bd.tree_var, chunks: bd.chunks, under: bd.under, cells: bd.cells, near_idx: bd.near_idx, ax: bd.ax, ay: bd.ay, shown: 0.0, mid_t: 0.0, fine_t: 0.0, tall })));
         }
         bytes
     }
@@ -2885,7 +3124,7 @@ mod tests {
         };
         let net = RoadNet { paths: vec![path(0.0, false), path(8.0, true)], ..Default::default() };
         let road_index = RoadIndex::build(&net, ext, unit_m);
-        let tile = BTile { center, radius: 500.0, gpu: None, footprints: Vec::new(), last_used: 0, net, road_index, cars: Vec::new(), parked: Vec::new(), trees: Vec::new(), tree_var: Vec::new(), chunks: Vec::new(), under: Vec::new(), cells: Vec::new(), near_idx: Vec::new(), ax: [0.0; 4], ay: [0.0; 4], shown: 1.0, mid_t: 1.0, fine_t: 1.0, tall: 0.0 };
+        let tile = BTile { center, radius: 500.0, gpu: None, footprints: Vec::new(), last_used: 0, net, road_index, cars: Vec::new(), parked: Vec::new(), peds: None, district: pedestrians::District::Rural, trees: Vec::new(), tree_var: Vec::new(), chunks: Vec::new(), under: Vec::new(), cells: Vec::new(), near_idx: Vec::new(), ax: [0.0; 4], ay: [0.0; 4], shown: 1.0, mid_t: 1.0, fine_t: 1.0, tall: 0.0 };
         w.builds.insert(id, BSlot::Ready(Box::new(tile)));
         let up = center.normalize();
         let street = w.surface_at(center).unwrap();
@@ -3186,8 +3425,7 @@ mod tests {
     }
 
     #[test]
-    fn obb_and_tree_collisions_respect_45_deg_yaw_and_concave_notches() {
-        let p = origin();
+    fn obb_and_tree_collisions_respect_45_deg_yaw_and_concave_notches() {        let p = origin();
         let (e, n, _) = geo::enu(p);
         let yaw = std::f64::consts::FRAC_PI_4; // facing NE
         let fwd = e * yaw.sin() + n * yaw.cos();
@@ -3219,5 +3457,100 @@ mod tests {
         // Touching the actual wing wall at (1.5, 6): MUST push out east!
         let push = obb_ring_push(&l_ring, p + e * 1.5 + n * 6.0, half, 0.0, e, n).expect("wing wall pushes");
         assert!(push.dot(e) > 0.4, "pushed out of wing toward courtyard: {:?}", push);
+    }
+
+    // ----------------------------------------------------------- pedestrians
+
+    /// A flat world with one detail tile of three parallel streets, each with
+    /// a sidewalk, around the origin.
+    fn crowd_world() -> (World, TileId) {
+        let mut w = flat_world();
+        let center = origin();
+        let id = TileId::at(0.0, 0.0, DATA_ZOOM);
+        let mut paths = Vec::new();
+        for k in 0..3 {
+            let z = (k as f32 - 1.0) * 40.0;
+            let pts = vec![Vec3::new(0.0, -450.0, z), Vec3::new(0.0, 450.0, z)];
+            paths.push(crate::roads::Path {
+                pts,
+                cum: vec![0.0, 900.0],
+                len: 900.0,
+                class: crate::sources::RC_MINOR,
+                oneway: false,
+                lanes: 1,
+                lane_w: 3.0,
+                park_off: 0.0,
+                speed: 8.0,
+                hidden: false,
+                drive_half: 5.0,
+                walk: true,
+                bridge: false,
+                local: vec![[0.0, 0.0], [900.0, 0.0]],
+                alt: vec![0.0, 0.0],
+                nodes: [k as u64 * 2, k as u64 * 2 + 1],
+                edge: [0, 0],
+                junctions: Vec::new(),
+                keep_clear: Vec::new(),
+            });
+        }
+        let net = RoadNet { paths, ..Default::default() };
+        let road_index = RoadIndex::build(&net, 1024.0, 1.0);
+        let tile = BTile { center, radius: 500.0, gpu: None, footprints: Vec::new(), last_used: 0, net, road_index, cars: Vec::new(), parked: Vec::new(), peds: None, district: pedestrians::District::Downtown, trees: Vec::new(), tree_var: Vec::new(), chunks: Vec::new(), under: Vec::new(), cells: Vec::new(), near_idx: Vec::new(), ax: [0.0; 4], ay: [0.0; 4], shown: 1.0, mid_t: 1.0, fine_t: 1.0, tall: 0.0 };
+        w.builds.insert(id, BSlot::Ready(Box::new(tile)));
+        (w, id)
+    }
+
+    #[test]
+    fn a_crowd_spawns_near_and_clears_at_the_streaming_boundary() {
+        let (mut w, id) = crowd_world();
+        w.update_crowds(1.0 / 30.0, origin(), 13.0, None);
+        let Some(BSlot::Ready(b)) = w.builds.get(&id) else { panic!("tile") };
+        let peds = b.peds.as_ref().expect("a crowd near the player");
+        assert!(peds.len() > 100, "a busy street needs 100+ people: {}", peds.len());
+        assert!(w.crowd_level > 0.0, "the crowd is audible");
+        w.update_crowds(1.0 / 30.0, origin() + east() * 6000.0, 13.0, None);
+        let Some(BSlot::Ready(b)) = w.builds.get(&id) else { panic!("tile") };
+        assert!(b.peds.is_none(), "the crowd is gone with the tile's distance");
+        // Back in reach: a fresh crowd, not a pile of stale bodies.
+        w.update_crowds(1.0 / 30.0, origin(), 13.0, None);
+        let Some(BSlot::Ready(b)) = w.builds.get(&id) else { panic!("tile") };
+        assert!(b.peds.as_ref().is_some_and(|p| p.len() > 100));
+    }
+
+    #[test]
+    fn pedestrian_instances_are_finite_near_and_far() {
+        let (mut w, id) = crowd_world();
+        w.update_crowds(1.0 / 30.0, origin(), 13.0, None);
+        w.draw_b.push(id);
+        let mut out = Vec::new();
+        let n = w.pedestrian_instances(origin() + DVec3::new(0.0, 2.0, -30.0), 13.0, &mut out);
+        assert!(n > 0, "the crowd is drawn");
+        assert!(out.iter().all(|(mesh, inst)| (*mesh >= crate::avatar::BASE && *mesh < crate::cars::PLAYER_BASE) && inst.m.iter().flatten().all(|v| v.is_finite())));
+        // From far enough away, the far model is a single instance per person
+        // and the near avatar's 16 parts are not emitted.
+        out.clear();
+        let n2 = w.pedestrian_instances(origin() + DVec3::new(0.0, 0.0, -120.0), 13.0, &mut out);
+        assert!(n2 > 0 && out.len() == n2, "far pedestrians are one instanced body each");
+        assert!(out.iter().all(|(mesh, _)| *mesh >= pedestrians::MESH_BASE && *mesh < pedestrians::MESH_BASE + pedestrians::FAR_MESHES as u32));
+    }
+
+    #[test]
+    fn a_pedestrian_is_hurt_by_a_driven_car_and_reports_a_witness() {
+        let (mut w, id) = crowd_world();
+        w.update_crowds(1.0 / 30.0, origin(), 13.0, None);
+        let (center, target) = {
+            let Some(BSlot::Ready(b)) = w.builds.get(&id) else { panic!("tile") };
+            let p = b.peds.as_ref().and_then(|p| p.first()).expect("a pedestrian");
+            let up = b.center.normalize().as_vec3();
+            (b.center, pedestrians::pose(&b.net, p, up).expect("pose").pos)
+        };
+        // Put a fast car right on a pedestrian, wide enough to reach the
+        // pavement, and step.
+        let car = CrowdPlayer { pos: center + target.as_dvec3(), vel: east() * 20.0, half: [7.0, 3.0], dir: east(), on_foot: false };
+        let mut hits = 0;
+        for _ in 0..20 {
+            hits += w.update_crowds(1.0 / 30.0, origin(), 13.0, Some(car)).iter().filter(|e| matches!(e.kind, CrowdEventKind::Impact { .. } | CrowdEventKind::Died { .. } | CrowdEventKind::Witness { .. })).count();
+        }
+        assert!(hits > 0, "driving through the crowd did nothing");
     }
 }
