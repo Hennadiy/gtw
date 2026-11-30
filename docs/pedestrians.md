@@ -1,0 +1,157 @@
+# Pedestrians and crowds
+
+Issue: <https://github.com/galatolofederico/gtw/issues/7>
+
+Pedestrians are a streamed living-world layer, built beside traffic. They
+belong to the same detail tile (`src/world.rs`, `BTile`) and use the same
+`RoadNet`, surface heights and tile lifecycle: a tile that is not ready has no
+pedestrians, and when a building tile is evicted its crowd goes with it.
+
+## Where they walk
+
+`src/roads.rs` now keeps pedestrian-only ways (`RC_PATH`) in
+`RoadNet::walks`, separate from `RoadNet::paths` so traffic can never route onto
+them. `RoadNet::ped_nodes` is the walk graph: road ends and mid-street junctions
+on roads with a sidewalk (`Path::walk`), plus footpath ends. Traffic's `Link`
+graph is unchanged.
+
+A pedestrian on a street walks in the sidewalk band, centred `SIDEWALK_W / 2`
+from the kerb (the same 1.9 m band the road shader draws). Footpaths are walked
+down the middle. Crossings are the painted zebras at the ends of stop lines:
+`Path::keep_clear` stores the junction projection and a radius, and the zebra
+lies 2.5 m out from the junction edge, so its distance along the path is
+`radius - 4` on each side. A walker may only change sidewalk sides at one of
+those s coordinates, and waits at the kerb if a moving car is within reach of
+the zebra. The body position comes from `Path::sample`/`Path::alt`, so feet stay
+on the ribbon the roads are drawn on; there is no fall through a loading tile.
+
+## Streaming, density and the daily rhythm
+
+`World::update_crowds` is called on the ground (walking, driving, or falling).
+It spawns a tile's crowd when the tile edge is within `SPAWN_DIST` (950 m),
+clears it beyond `DESPAWN_DIST` (1500 m), and only steps tiles within
+`SIM_DIST` (420 m). `MAX_PER_TILE` caps one tile at 420.
+
+`pedestrians::district` approximates a district from the street mix (major
+roads, minor streets, footpaths and junctions): downtown, shopping,
+residential, park, industrial or rural. Its `crowd_scale` sets how much of the
+nominal crowd the district fields. `pedestrians::activity(hour, district)`
+gives a 0..1 share through the day; as with traffic, each person has a rank and
+the share thins the far crowd. Someone within 65 m of the camera is always
+drawn, so the player can never bump into an invisible body. Spawned groups of
+two or three make shopping streets and park paths read as social. About a fifth
+of groups gather at junction corners (the nearest thing this map data has to a
+station forecourt or a shopping corner), standing rather than passing through.
+
+## Animation
+
+Nearby people use the player's 16-piece `avatar` rig with walk/run/idle motion,
+a per-person height and one of the four clothing palettes. A hit leans the body
+back; a downed or dead body is tipped onto the ground and lowered until its
+lowest vertex touches the pavement. This is the streamlined equivalent of a
+ragdoll: it is rigid, not articulated physics, and is documented as such.
+
+Beyond `FAR_LOD` (55 m) one low-poly body mesh is drawn per person (three
+clothing colours, three draw calls for the whole distant crowd), and beyond
+`DRAW_FAR` (260 m) nothing is drawn. The near rig costs 16 instances per body;
+the far model costs one. There is no per-pedestrian skinned mesh and no extra
+drawn geometry for the crossing paint.
+
+## Avoidance and reactions
+
+Each step reads the previous positions in one pass: people pass on their right,
+slow behind someone ahead, and keep a hard 0.56 m body separation. They also
+give way to the player on foot, parked cars, the kerb/wall band and the lamp
+posts/signal poles the road mesh places on the kerb (recomputed from the same
+spacing constants; this is an approximation of the actual furniture, not a copy
+of every pole). Lane traffic on the carriageway is not steered around: a person
+only meets it while crossing.
+
+Reactions are driven by `pedestrians::Alarm` records shared across nearby
+tiles:
+
+- gunfire/explosion: people within 45 m flee, some scream; a few run toward the
+  disturbance and call for help;
+- an impact or death: people nearby flee or gather and call; the first helper
+  emits a call;
+- police: people stop and watch for a few seconds (there is no police force in
+  this checkout; this is the hook);
+- a car approaching at more than 8 m/s: someone close and in its path starts to
+  flee.
+
+The aircraft's ground blasts call `World::crowd_gunfire`; there is no ground
+weapon system in this checkout, so `World::crowd_weapon_hit` and `World::crowd_police`
+are ready for it (and are exercised by tests and the crowd check). A witness event
+feeds `Game::crowd_wanted`, shown as a "Wanted" line in the ground HUD. It decays
+after 30 s; no police chase or wanted save state is implemented.
+
+## Impacts, damage and death
+
+Traffic cars and the player's car/body are tested as oriented boxes against the
+pedestrian's body circle. A moving hit knocks the body back, applies damage
+(13 hit points per m/s over 2.5 m/s for traffic, 16 per m/s over 2 m/s for the
+player), produces a hit pose and then a down-and-up or dead pose. The player's
+vehicle takes a small amount of `VehicleDamage` from a pedestrian impact, and
+the crowd reports the offence as a witness. Pedestrians are not solid obstacles
+to the player's own capsule: the player walks through the space where they are,
+but they give way; this avoids a second character-collision solver.
+
+Corpses remain for `CORPSE_TIME` (22 s), then are removed. Crowds are never
+written to the resume save.
+
+## Audio
+
+`pedestrians` emits footstep, chatter, scream and call events with positions;
+`Game` places them through `audio::emitter_gain_pan` and the existing event
+queue. `audio::WorldAudio` also carries a `crowd` murmur level (nearby live
+people), synthesised as a low, slowly swelling whisper in the ground mix. All
+one-shot voices use the existing synthesiser; no new audio files or
+dependencies were added.
+
+## Performance
+
+`--crowd-check` runs a deterministic synthetic street with no GPU or network:
+it spawns the crowd, steps it through walking, crossing, a car strike and
+gunfire, draws far instances and prints the measured milliseconds per tick and
+the pedestrian count. On the development machine (optimised test profile) 125
+pedestrians step in about 0.08 ms/tick; the busiest unit test keeps 159 people
+and measures 0.09 ms/tick, and drawing 120 of them all at near LOD costs about
+0.24 ms/frame for 19,200 instances. The near-avatar path is only used inside
+55 m, so a busy street of 100+ people spends well under a 60 Hz frame's budget.
+
+## Controls
+
+There are no new key or gamepad bindings and no new clickable controls: the
+crowd is ambient. The only user-facing addition is the Wanted line when
+witnesses report a crime.
+
+## Verification
+
+- `cargo test pedestrians::tests` covers sidewalk/kerb clamping, crossing at
+  the painted zebra, stable group avoidance, gunfire/help reactions, traffic
+  impacts and witness events, the weapon/police hooks, turning at nodes, the
+  time-of-day curve, and a 100+ pedestrian LOD/frame-budget check.
+- `cargo test world::tests::a_crowd` and the `pedestrian` world tests cover
+  spawn/despawn at streaming distance, finite near/far instances, and a driven
+  car hurting a pedestrian.
+- `cargo run -- --crowd-check` is the headless proof; `cargo test --test gtw_smoke`
+  runs it and checks the CLI.
+- Visual checks that remain manual: walking a busy district at day and night,
+  watching LOD transitions, driving into a crowd, and watching a blast scare a
+  street. The renderer is only numerically checked headless (finite instance
+  matrices, mesh ids), not pixel-checked.
+
+## Known limitations
+
+- OSM land use and transit stations are not available in `BuildingData`; the
+  district mix is inferred from the road network, there is no explicit station
+  crowd, and junction groups stand in for public-space gatherings.
+- The crowd reacts to aircraft ground blasts and to the public
+  `World::crowd_gunfire`/`crowd_weapon_hit` hooks, but no ground weapon or
+  police implementation exists in this checkout.
+- Street furniture avoidance uses the lamp/signal spacing constants rather
+  than the exact mesh furniture, and parked-car avoidance covers the kerbside
+  cars the tile already keeps.
+- The down/death pose is a rigid tip-over, not a multi-body ragdoll.
+- Traffic does not brake for people in the zebra: people wait for a gap.
+- Wanted state is a transient HUD hook, not saved, and no police respond.
