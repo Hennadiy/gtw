@@ -1918,7 +1918,7 @@ impl Synth {
             }
             Event::Scrape(s) => {
                 let s = s.clamp(0.1, 2.0);
-                let v = Voice::new(0.42, r.range(-0.45, 0.45), Bus::Mid).noise(2800.0, 1100.0, 0.8, 0.8 * s, 0.16).tone(92.0, 58.0, 0.16 * s, 0.09);
+                let v = Voice::new(0.42, r.range(-0.45, 0.45), Bus::Ground).noise(2800.0, 1100.0, 0.8, 0.8 * s, 0.16).tone(92.0, 58.0, 0.16 * s, 0.09);
                 self.push(v);
             }
             Event::Horn(s) => {
@@ -2441,6 +2441,7 @@ mod tests {
             Event::Reload(1.0),
             Event::BulletHit { metal: false, gain: 1.0, pan: 0.0 },
             Event::DryFire(1.0),
+            Event::Scrape(1.0),
         ]);
         let x: Vec<[f32; 2]> = (0..RATE / 2).map(|_| [s.next().unwrap(), s.next().unwrap()]).collect();
         rms(&x)
