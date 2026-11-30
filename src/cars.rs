@@ -68,6 +68,12 @@ pub fn lamps(model: u8) -> [[f32; 3]; 2] {
 }
 
 /// The geometry of one player car model, for the physics and the wheels.
+/// A model's roof height (m), for shots and blasts.
+pub fn height(model: u8) -> f32 {
+    static H: std::sync::OnceLock<[f32; N_MODELS]> = std::sync::OnceLock::new();
+    H.get_or_init(|| carmesh::specs().map(|s| s.h))[model.min(N_MODELS as u8 - 1) as usize]
+}
+
 pub fn player_geom(model: u8) -> CarGeom {
     let s = &carmesh::specs()[model.min(N_MODELS as u8 - 1) as usize];
     CarGeom { wheels: wheel_spots(s), half: [(s.w + 0.05) as f64, s.len as f64 * 0.5] }
@@ -165,6 +171,8 @@ pub struct Car {
     pub yield_t: f32,
     /// Damage taken from the player's car, 0..1; it slows the car for good.
     pub hurt: f32,
+    /// Hit points lost to the player's weapons (see `arms::CAR_HEALTH`).
+    pub wear: f32,
     /// Under the 3D tiles: how far the mesh's street is above our road here,
     /// and the frame it was found on (World::photo_car_lights).
     pub street: std::cell::Cell<(f32, u32)>,
@@ -184,7 +192,7 @@ const YIELD_BRAKE: f32 = 12.0;
 /// A car at a known distance along a path, for a synthetic tile (the
 /// `--carjack` smoke run): a real car in every other respect.
 pub fn placed(path: u32, s: f32, v: f32, model: u8, col: [f32; 3]) -> Car {
-    Car { path, s, fwd: true, lane: 0, v, vmul: 1.0, model, col, rank: 0.0, dir: Vec3::ZERO, shift: Vec3::ZERO, bump: Vec3::ZERO, gap: 1e9, yield_t: 0.0, hurt: 0.0, street: std::cell::Cell::new((0.0, u32::MAX)) }
+    Car { path, s, fwd: true, lane: 0, v, vmul: 1.0, model, col, rank: 0.0, dir: Vec3::ZERO, shift: Vec3::ZERO, bump: Vec3::ZERO, gap: 1e9, yield_t: 0.0, hurt: 0.0, wear: 0.0, street: std::cell::Cell::new((0.0, u32::MAX)) }
 }
 
 /// Carry a collision shove: the offset moves at the bump velocity, and tyre
@@ -245,6 +253,7 @@ fn place(net: &RoadNet, c: &mut Car, seed: u32) -> bool {
             c.dir = Vec3::ZERO;
             c.yield_t = 0.0;
             c.hurt = 0.0;
+            c.wear = 0.0;
             return true;
         }
         pick -= w;
@@ -258,7 +267,7 @@ pub fn spawn(net: &RoadNet, tile_seed: u32) -> Vec<Car> {
     let mut cars = Vec::with_capacity(n);
     for k in 0..n as u32 {
         let seed = tile_seed ^ k.wrapping_mul(2654435761);
-        let mut c = Car { path: 0, s: 0.0, fwd: true, lane: 0, v: 0.0, vmul: 0.82 + 0.36 * hash(seed, 5), model: 0, col: [0.5; 3], rank: hash(seed, 6), dir: Vec3::ZERO, shift: Vec3::ZERO, bump: Vec3::ZERO, gap: 1e9, yield_t: 0.0, hurt: 0.0, street: std::cell::Cell::new((0.0, u32::MAX)) };
+        let mut c = Car { path: 0, s: 0.0, fwd: true, lane: 0, v: 0.0, vmul: 0.82 + 0.36 * hash(seed, 5), model: 0, col: [0.5; 3], rank: hash(seed, 6), dir: Vec3::ZERO, shift: Vec3::ZERO, bump: Vec3::ZERO, gap: 1e9, yield_t: 0.0, hurt: 0.0, wear: 0.0, street: std::cell::Cell::new((0.0, u32::MAX)) };
         if place(net, &mut c, seed) {
             c.model = car_model(hash(seed, 7), net.paths[c.path as usize].class <= 2);
             c.col = livery(c.model, hash(seed, 8));
@@ -600,6 +609,7 @@ mod tests {
                 gap: 0.0,
                 yield_t: 0.0,
                 hurt: 0.0,
+                wear: 0.0,
                 street: Default::default(),
             })
             .collect();

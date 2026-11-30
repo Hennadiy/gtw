@@ -1,4 +1,5 @@
 mod airframe;
+mod arms;
 mod airfield;
 mod airmodels;
 mod airports;
@@ -21,6 +22,7 @@ mod crash;
 mod damage;
 mod destruct;
 mod fetch;
+mod firefight;
 mod frame_pacer;
 mod fsr3;
 mod fsr4;
@@ -606,6 +608,8 @@ struct Args {
     flat: bool,
     /// --carjack: take a traffic car and get out again, for the smoke run
     carjack: bool,
+    /// --firefight: shoot a car until it goes up, then fire a rocket, for the smoke run
+    firefight: bool,
     /// --crowd-check: run the deterministic pedestrian navigation/impact/
     /// gunfire check headless and exit (see `pedestrians::self_check`)
     crowd_check: bool,
@@ -619,7 +623,7 @@ struct Args {
     no_save: bool,
 }
 
-const CLI_USAGE: &str = "gtw [--version] [--menu | --no-menu] [--start foot|car|plane] [--flat] [--carjack] [--crowd-check] [--bailout SECONDS] [--car-bailout SECONDS] [--no-save] [--menu-screen main|fly|aircraft|settings] [--menu-view LAT,LON,ALT_M] [--hangar mine|download[:FOLDER]] [--place \"city or address\"] [--lat D --lon D] [--alt M | --agl M] [--heading DEG] [--speed KT] [--time HOURS] [--time-rate X] [--day 0..364] [--clouds 0..1] [--storms 0..1] [--alto 0..1] [--wind KT,FROM_DEG] [--haze 0.2..40] [--rain 0..1] [--rain-at KM,BEARING] [--wet 0..1] [--birds off|low|medium|high] [--flock gull|crow|starling|buzzard|goose,KM[,BEARING[,AGL_M]]] [--snow auto|off|always] [--weather [clear|fair|hazy|overcast|windy|storm]] [--storm-at KM,BEARING[,RADIUS_KM][,shower|thunder|severe|supercell]] [--squall-at KM,BEARING[,LENGTH_KM]] [--strike cg|ic,KM,BEARING@SECONDS] [--flight-menu SECONDS] [--pause-menu flight|places|radio|weather|game|settings[:SECTION]|controls|failures[@SECONDS]] [--settings general|graphics|sound|camera|controls|map] [--airport CODE [--runway 28L] [--approach]] [--aircraft KEY] [--max-zoom 8..19] [--cockpit | --tail-view] [--fov DEG] [--no-vsync] [--no-taa] [--graphics very-low|low|medium|high|ultra] [--storm-quality low|medium|high|ultra] [--contrails | --no-contrails] [--dynamic FPS] [--render-scale 0.35..2] [--upscaler bilinear|fsr1|fsr3|fsr4] [--fsr4-install] [--headless] [--minimap plan|satellite] [--minimap-up north|heading] [--full-map] [--fps-log] [--bench SECONDS] [--mute] [--lang CODE] [--fuel 0..1] [--cold] [--arcade] [--mcp | --no-mcp] [--mcp-port PORT] [--offline] [--imagery URL_TEMPLATE] [--google | --no-google] [--photoreal | --no-photoreal] [--photo-detail low|medium|high|ultra] [--no-pave] [--google-key KEY] [--hold SECONDS] [--no-scenery] [--surface-probe LAT,LON] [--livery N] [--still] [--boost-at SECONDS] [--stage-at SECONDS] [--engines GROUP] [--ship] [--damage ...]";
+const CLI_USAGE: &str = "gtw [--version] [--menu | --no-menu] [--start foot|car|plane] [--flat] [--carjack] [--firefight] [--crowd-check] [--bailout SECONDS] [--car-bailout SECONDS] [--no-save] [--menu-screen main|fly|aircraft|settings] [--menu-view LAT,LON,ALT_M] [--hangar mine|download[:FOLDER]] [--place \"city or address\"] [--lat D --lon D] [--alt M | --agl M] [--heading DEG] [--speed KT] [--time HOURS] [--time-rate X] [--day 0..364] [--clouds 0..1] [--storms 0..1] [--alto 0..1] [--wind KT,FROM_DEG] [--haze 0.2..40] [--rain 0..1] [--rain-at KM,BEARING] [--wet 0..1] [--birds off|low|medium|high] [--flock gull|crow|starling|buzzard|goose,KM[,BEARING[,AGL_M]]] [--snow auto|off|always] [--weather [clear|fair|hazy|overcast|windy|storm]] [--storm-at KM,BEARING[,RADIUS_KM][,shower|thunder|severe|supercell]] [--squall-at KM,BEARING[,LENGTH_KM]] [--strike cg|ic,KM,BEARING@SECONDS] [--flight-menu SECONDS] [--pause-menu flight|places|radio|weather|game|settings[:SECTION]|controls|failures[@SECONDS]] [--settings general|graphics|sound|camera|controls|map] [--airport CODE [--runway 28L] [--approach]] [--aircraft KEY] [--max-zoom 8..19] [--cockpit | --tail-view] [--fov DEG] [--no-vsync] [--no-taa] [--graphics very-low|low|medium|high|ultra] [--storm-quality low|medium|high|ultra] [--contrails | --no-contrails] [--dynamic FPS] [--render-scale 0.35..2] [--upscaler bilinear|fsr1|fsr3|fsr4] [--fsr4-install] [--headless] [--minimap plan|satellite] [--minimap-up north|heading] [--full-map] [--fps-log] [--bench SECONDS] [--mute] [--lang CODE] [--fuel 0..1] [--cold] [--arcade] [--mcp | --no-mcp] [--mcp-port PORT] [--offline] [--imagery URL_TEMPLATE] [--google | --no-google] [--photoreal | --no-photoreal] [--photo-detail low|medium|high|ultra] [--no-pave] [--google-key KEY] [--hold SECONDS] [--no-scenery] [--surface-probe LAT,LON] [--livery N] [--still] [--boost-at SECONDS] [--stage-at SECONDS] [--engines GROUP] [--ship] [--damage ...]";
 
 fn parse_args() -> Args {
     let v: Vec<String> = std::env::args().skip(1).collect();
@@ -732,6 +736,7 @@ fn parse_args_from(v: &[String]) -> Result<Args, String> {
         start: None,
         flat: false,
         carjack: false,
+        firefight: false,
         crowd_check: false,
         bailout: None,
         car_bailout: None,
@@ -830,6 +835,10 @@ fn parse_args_from(v: &[String]) -> Result<Args, String> {
             }
             "--flat" => {
                 a.flat = true;
+                used = 1;
+            }
+            "--firefight" => {
+                a.firefight = true;
                 used = 1;
             }
             "--carjack" => {
@@ -1731,6 +1740,8 @@ struct Game {
     /// police force in this checkout yet (see `pedestrians::self_check`).
     crowd_wanted: f32,
     crowd_wanted_t: f64,
+    /// The ground weapons, rockets in flight and wrecks (firefight.rs).
+    arms: firefight::Arms,
     /// hand-made scenery objects drawn last frame (for the credits)
     n_scenery: usize,
     skyglow: skyglow::SkyGlow,
@@ -2030,6 +2041,8 @@ impl Game {
         solids.extend(cars::build_far_models());
         debug_assert_eq!(solids.len() as u32, bailout::MESH_BASE);
         solids.extend(bailout::meshes().iter().cloned());
+        debug_assert_eq!(solids.len() as u32, arms::MESH_BASE);
+        solids.extend(arms::meshes().iter().cloned());
         r.set_inst_meshes(&solids);
         r.set_scenery(scenery::packs());
         let mut menu = menu::Menu::new(lat, lon, args.hour);
@@ -2241,7 +2254,7 @@ impl Game {
             character,
             menu, menu_go: args.menu_go, heading: args.heading.to_radians(), destr: destruct::Destruction::new(secs.to_bits()),
             sheds: damage::Sheds::default(), fx_anchor: plane.pos, fx_shift: DVec3::ZERO, smoke_acc: 0.0, flash: Vec::new(), airport_note: (String::new(), -100.0), weapon_flash: None, damage_spec: args.damage.clone(), wreck_dirty: false, wreck_t: 0.0, wreck_seen: 0.0,
-            start_rx: None, loading: None, name_rx: None, last_click: -10.0, n_cars: 0, crowd_wanted: 0.0, crowd_wanted_t: -100.0, n_scenery: 0, skyglow: Default::default(), snowmap: Default::default(), snowtrack: Default::default(), birds: birds::Birds::with_flocks(args.flocks.clone()), birds_level: args.birds, contrails: contrails::Contrails::new(), contrail_draw: contrails::DrawData::default(), bird_insts: 0, bird_shape: ("", birds::Shape::default()), gauges: gauges::Gauges::new(&plane, secs.to_bits()), glass, lightning, rain_field: storm::RainField::default(), cam_rain: 0.0, cam_hail: 0.0, snow_field: storm::RainField::default(), cam_snow: start_snow, cam_blow: 0.0, fresh: snow::Fresh::default(), fresh_line: 0.0, storm_adapt: 0.0, city_adapt: 0.0, city_probe: None, plane, weapons,
+            start_rx: None, loading: None, name_rx: None, last_click: -10.0, n_cars: 0, crowd_wanted: 0.0, crowd_wanted_t: -100.0, arms: firefight::Arms::new(args.firefight), n_scenery: 0, skyglow: Default::default(), snowmap: Default::default(), snowtrack: Default::default(), birds: birds::Birds::with_flocks(args.flocks.clone()), birds_level: args.birds, contrails: contrails::Contrails::new(), contrail_draw: contrails::DrawData::default(), bird_insts: 0, bird_shape: ("", birds::Shape::default()), gauges: gauges::Gauges::new(&plane, secs.to_bits()), glass, lightning, rain_field: storm::RainField::default(), cam_rain: 0.0, cam_hail: 0.0, snow_field: storm::RainField::default(), cam_snow: start_snow, cam_blow: 0.0, fresh: snow::Fresh::default(), fresh_line: 0.0, storm_adapt: 0.0, city_adapt: 0.0, city_probe: None, plane, weapons,
             airport_rx: None, hold_spot: None, bench: args.bench.map(Bench::new),
             prefs_lang: args.lang.or(prefs.lang),
             prefs_t: 0.0,
@@ -3092,6 +3105,7 @@ impl Game {
             plane,
             last_car,
             clock,
+            arms: Some(firefight::saved_arms(&self.arms.arsenal, self.crowd_wanted)),
         }
     }
 
@@ -3198,6 +3212,13 @@ impl Game {
         }
         self.vehicle = None;
         self.last_car = s.last_car.as_ref().map(|c| self.saved_vehicle(c));
+        // The weapons and the wanted level (a version 1 save has none: a fresh start).
+        if let Some(a) = s.arms.as_ref() {
+            let w = arms::Weapon::parse(&a.current).unwrap_or_default();
+            self.arms.arsenal = arms::Arsenal::restored(w, a.mag, a.reserve);
+            self.crowd_wanted = a.wanted.clamp(0.0, 5.0);
+            self.crowd_wanted_t = self.real;
+        }
         match s.mode {
             save::SaveMode::Foot => {
                 let Some(f) = s.foot.as_ref() else { return false };
@@ -4412,6 +4433,14 @@ impl Game {
     }
 
     fn foot_controls(&self) -> character::CharacterControls {
+        let c = self.unarmed_controls();
+        if self.shooter_mode() {
+            return self.shooter_controls(c);
+        }
+        c
+    }
+
+    fn unarmed_controls(&self) -> character::CharacterControls {
         let k = |id: &str| self.foot_key_down(id);
         // The pad's left stick walks: pushed forward (the flight axis reads
         // nose down) is forward, and right is right.
@@ -4479,6 +4508,7 @@ impl Game {
         // it, and brakes for a few seconds afterwards.
         let mut traffic = Vec::new();
         self.world.traffic_bodies_near(self.character.pos, 4.0, &mut traffic);
+        self.wreck_bodies(self.character.pos, 4.0, &mut traffic);
         let hit = self.character.hit_traffic(&traffic);
         if let Some(hit) = hit {
             self.world.brake_traffic(&hit.body);
@@ -4519,6 +4549,9 @@ impl Game {
         };
         let mut traffic = Vec::new();
         self.world.traffic_bodies_near(v.pos, 24.0, &mut traffic);
+        let near = v.pos;
+        self.wreck_bodies(near, 24.0, &mut traffic);
+        let Some(v) = self.vehicle.as_mut() else { return };
         let was_water = v.water;
         let s = v.step(dt, &c, &self.world, &wx, &traffic);
         let (pos, yaw, speed, water) = (s.pos, s.yaw, s.speed, s.water);
@@ -4957,6 +4990,16 @@ impl Game {
                 self.pad_car_brake = false;
                 self.pad_car_handbrake = false;
                 self.pad_ground_sprint = down.contains(&PadBtn::RB);
+                // The weapons (padmap::FOOT_LAYOUT): RT fires, LT aims, X
+                // takes the next weapon and B reloads.
+                self.arms.pad_fire = down.contains(&PadBtn::RT);
+                self.arms.pad_aim = down.contains(&PadBtn::LT);
+                if pressed.contains(&PadBtn::X.gilrs()) {
+                    self.cycle_weapon(true);
+                }
+                if pressed.contains(&PadBtn::B.gilrs()) {
+                    self.reload_weapon();
+                }
                 if pressed.contains(&PadBtn::A.gilrs()) {
                     self.pad_jump = true;
                 }
@@ -5742,9 +5785,9 @@ impl Game {
     /// Keep the pointer at screen centre while mouse-look is active. The ray
     /// through that point also aims clickable cockpit controls.
     fn sync_mouse_capture(&mut self) {
+        // The cockpit view takes the mouse, and so does a weapon in hand on foot.
         let want = self.window.has_focus()
-            && self.mode == Mode::Fly
-            && self.cam_mode == 1
+            && ((self.mode == Mode::Fly && self.cam_mode == 1) || self.shooter_mode())
             && !self.crashed
             && !self.pause_open
             && !self.info_open
@@ -6050,6 +6093,12 @@ impl Game {
             }
             KeyCode::KeyR if self.arcade || self.crashed => self.respawn_here(),
             KeyCode::KeyR => self.arcade_only(t!("game.respawning_in_flight")),
+            // On foot the weapons have X (next) and Z (reload); F (fire) and
+            // Q (aim) are held keys, read by the weapons each step, and must
+            // not reach the aircraft's flaps.
+            KeyCode::KeyX if self.mode == Mode::Walk => self.cycle_weapon(true),
+            KeyCode::KeyZ if self.mode == Mode::Walk => self.reload_weapon(),
+            KeyCode::KeyF | KeyCode::KeyQ if self.mode == Mode::Walk => {}
             KeyCode::F7 if self.mode == Mode::Fly && !self.crashed => self.bail_out(),
             KeyCode::F7 if self.mode == Mode::Drive => self.leave_car(),
             KeyCode::KeyB if self.mode == Mode::Drive => self.honk(),
@@ -6537,8 +6586,15 @@ impl Game {
     }
 
     fn anchor_fx(&mut self, at: DVec3) {
+        self.anchor_fx_within(at, 800.0);
+    }
+
+    /// The same, keeping the effects within `reach` of the anchor. On the
+    /// ground the action is close by and the smoke volume round the anchor
+    /// is only some 300 m across, so it is moved sooner (`firefight.rs`).
+    fn anchor_fx_within(&mut self, at: DVec3, reach: f64) {
         let stale = self.crash.as_ref().map(|c| c.time > 90.0).unwrap_or(true);
-        if stale && (self.fx_anchor - at).length() > 800.0 {
+        if stale && (self.fx_anchor - at).length() > reach {
             // Live particles are carried over into the new frame.
             self.fx_shift += self.fx_anchor - at;
             self.crash = None;
@@ -6666,6 +6722,13 @@ impl Game {
                 }
             }
         }
+        self.break_building(tile, idx, at, vel, energy, hit, femit);
+    }
+
+    /// Break a building where it was hit, however small the blow: a rocket
+    /// going off against a wall breaks out the part round it even in a
+    /// tower (`destruct::collapse` sizes the hole from the energy).
+    fn break_building(&mut self, tile: geo::TileId, idx: usize, at: DVec3, vel: DVec3, energy: f64, hit: Option<destruct::Hitter>, femit: &mut Vec<(DVec3, render::Particle)>) {
         let above = self.world.structure_of(tile, idx);
         let mut parts = Vec::new();
         for (t, i) in std::iter::once((tile, idx)).chain(above) {
@@ -7041,6 +7104,10 @@ impl Game {
                 }
             } else if self.car_bailout_at.is_some() {
                 if self.car_bailout_finished || self.real > 60.0 {
+                    self.quit = true;
+                }
+            } else if self.arms.script.is_some() {
+                if self.firefight_done() || self.real > 150.0 {
                     self.quit = true;
                 }
             } else if self.hold > 0.0 && self.real > self.hold {
@@ -7473,6 +7540,12 @@ impl Game {
         } else if !self.crashed && !in_menu && self.mode == Mode::Fall {
             self.step_fall(dt);
         }
+        // Ground weapons: the trigger on foot, and rockets and wrecks in any
+        // ground mode (a car set alight goes up while the player drives off).
+        if !self.crashed && !in_menu && (self.mode.ground() || self.mode == Mode::Fall) {
+            self.step_arms(dt);
+        }
+        femit.append(&mut self.arms.fx);
         if dt > 0.0 {
             self.destr.update(dt as f32, &self.world, &mut femit);
             // Buildings next door that heavy falling pieces went through.
@@ -7804,12 +7877,17 @@ impl Game {
             let dt = dt_real;
             let look_x = (self.foot_key_down("look_right") as i32 - self.foot_key_down("look_left") as i32) as f64;
             let look_y = (self.foot_key_down("look_down") as i32 - self.foot_key_down("look_up") as i32) as f64;
+            // (with a weapon in hand the look keys aim: up raises the view, as the mouse does)
+            let aim_keys = if self.shooter_mode() { -1.0 } else { 1.0 };
             self.cam_yaw = (self.cam_yaw + look_x * 1.6 * dt).rem_euclid(std::f64::consts::TAU);
-            self.cam_pitch = (self.cam_pitch + look_y * 1.1 * dt).clamp(-1.35, 1.35);
+            self.cam_pitch = (self.cam_pitch + look_y * aim_keys * 1.1 * dt).clamp(-1.35, 1.35);
             // With the keyboard the body steers and the view stays behind it;
             // a mouse drag or the look keys look round, and the view swings
             // back behind once they let go. The pad keeps its free camera.
-            if !padui::active() && look_x == 0.0 && look_y == 0.0 && !self.drag {
+            // With a weapon in hand it is the other way round: the mouse turns
+            // the view and the body follows it (firefight.rs).
+            let shooter = self.shooter_mode();
+            if !shooter && !padui::active() && look_x == 0.0 && look_y == 0.0 && !self.drag {
                 self.cam_yaw = follow_angle(self.cam_yaw, c.yaw, 6.0, dt).rem_euclid(std::f64::consts::TAU);
             }
             let up = c.pos.normalize();
@@ -7817,11 +7895,43 @@ impl Game {
             let bearing = self.cam_yaw;
             let ahead = east * bearing.sin() + north * bearing.cos();
             let eye = c.eye();
+            // Aiming narrows the view a little.
+            let zoom = if shooter { self.arms.raise.min(if self.arms.aiming { 1.0 } else { 0.0 }) } else { 0.0 };
+            fov = (60.0 - 18.0 * zoom).to_radians();
+            self.arms.fov = fov.to_degrees();
             if self.ground_first_person {
                 let pitch = self.cam_pitch;
                 cam = eye;
                 dir = (ahead * pitch.cos() + up * pitch.sin()).normalize();
                 upv = up;
+                self.arms.aim_from = cam;
+                self.arms.aim_dir = dir;
+            } else if shooter {
+                // Over the right shoulder, looking where the crosshair is: the
+                // view's pitch is the aim's. Pulled in when a wall is in the way.
+                let pitch = self.cam_pitch.clamp(-1.2, 1.2);
+                let look = (ahead * pitch.cos() + up * pitch.sin()).normalize();
+                let right = up.cross(ahead).normalize_or_zero() * -1.0;
+                let target = eye + up * 0.1 + right * (0.62 + 0.06 * zoom as f64);
+                let back = 2.5 - 1.25 * zoom as f64;
+                let mut chosen = None;
+                for k in [1.0, 0.8, 0.6, 0.42, 0.28, 0.15] {
+                    let p = target - look * (back * k);
+                    let (la, lo, alt) = geo::pos_to_lla(p);
+                    if self.world.ground(la, lo).is_some_and(|g| alt < g.h + 0.3) {
+                        continue;
+                    }
+                    if self.world.building_push_sphere(p, 0.3).is_some() {
+                        continue;
+                    }
+                    chosen = Some(p);
+                    break;
+                }
+                cam = chosen.unwrap_or(target - look * 0.3);
+                dir = look;
+                upv = up;
+                self.arms.aim_from = cam;
+                self.arms.aim_dir = dir;
             } else {
                 // Over the right shoulder, far enough back to see the ground
                 // ahead; pulled in when a wall or the ground is in the way.
@@ -8305,7 +8415,17 @@ impl Game {
         for (i, (p, r)) in self.world.craters.iter().take(8).enumerate() {
             g.crater[i] = v4(*p - cam, *r as f64);
         }
-        let mut psim = PSim { anchor: v4(self.fx_anchor - cam, 0.0), upv: v4(self.fx_anchor.normalize(), dt), cam_r: v4(cam_right, self.time), cam_u: v4(cam_up, 0.0), wind: v4(self.wx.steady(self.fx_anchor, 10.0), 0.0), shift: v4(self.fx_shift, 0.0), ..Default::default() };
+        // The particles' floor (anchor.w, metres above the anchor): on the
+        // ground the real ground under it, so smoke and flames from a car
+        // are not pushed up to the anchor's height if it sits off the ground
+        // (it is left where the aircraft was until the action moves away).
+        let floor = if self.mode.ground() || self.mode == Mode::Fall {
+            let (la, lo, alt) = geo::pos_to_lla(self.fx_anchor);
+            self.world.ground(la, lo).map_or(0.0, |g| (g.h - alt).clamp(-500.0, 50.0))
+        } else {
+            0.0
+        };
+        let mut psim = PSim { anchor: v4(self.fx_anchor - cam, floor), upv: v4(self.fx_anchor.normalize(), dt), cam_r: v4(cam_right, self.time), cam_u: v4(cam_up, 0.0), wind: v4(self.wx.steady(self.fx_anchor, 10.0), 0.0), shift: v4(self.fx_shift, 0.0), ..Default::default() };
         if dt > 0.0 {
             // The simulation runs this frame and applies the shift.
             self.fx_shift = DVec3::ZERO;
@@ -8520,7 +8640,7 @@ impl Game {
             // A first-person fall still builds that rig for the canopy's live
             // shoulder attachments, even though the avatar itself is hidden.
             let mut body_rig = None;
-            if avatar_drawn(self.mode, self.ground_first_person) || self.character.fall.is_some() {
+            if avatar_drawn(self.mode, self.ground_first_person) || self.character.fall.is_some() || self.shooter_mode() {
                 let c = &self.character;
                 let (fall, chute) = c.fall.as_ref().map_or((0.0, 0.0), |f| f.pose());
                 let up = c.pos.normalize();
@@ -8540,6 +8660,7 @@ impl Game {
                     steer: c.fall.as_ref().map_or(0.0, |f| f.steer),
                     car: c.car_bailout,
                     time: self.real,
+                    aim: self.arms_pose(),
                 };
                 let rig = avatar::pose(&motion);
                 if avatar_drawn(self.mode, self.ground_first_person) {
@@ -8551,6 +8672,8 @@ impl Game {
             if let (Some(f), Some(rig)) = (self.character.fall.as_ref(), body_rig.as_ref()) {
                 bailout::instances(cam, self.character.pos, self.character.yaw, f.open, f.steer, rig, &mut insts);
             }
+            // The weapon in hand (in first person too), rockets and wrecks.
+            self.arms_instances(cam, body_rig.as_ref(), &mut insts);
             self.destr.instances(cam, &mut insts, &mut fall);
             self.destr.skin_frame(cam);
             self.destr.upload_skins(&self.r);
@@ -9087,8 +9210,10 @@ impl Game {
     /// on the ground, and the minimap has the lower left.
     fn ground_hud(&mut self, ctx: &egui::Context) {
         use egui::{Align2, Color32, RichText};
+        self.arms_hud(ctx);
         let (fill, value) = health_bar(self.character.health);
         egui::Area::new(egui::Id::unique("ground hud")).anchor(Align2::RIGHT_BOTTOM, [-24.0, -40.0]).interactable(false).show(ctx, |ui| {
+            self.arms_panel(ui);
             egui::Frame::new().fill(Color32::from_black_alpha(150)).corner_radius(menu::R_WIDGET).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
                 ui.set_width(240.0);
                 ui.horizontal(|ui| {
@@ -10263,7 +10388,11 @@ impl ApplicationHandler for App {
         }
         if let DeviceEvent::MouseMotion { delta } = event {
             let (sx, sy) = g.look_signs();
-            let k = g.look_sens * g.head.zoom;
+            // (on foot, aiming slows the view a little, as the zoom does in the cockpit)
+            let k = g.look_sens * if g.mode == Mode::Fly { g.head.zoom } else if g.arms.aiming { 0.7 } else { 1.0 };
+            // On foot the view's pitch follows the mouse the way a shooter's
+            // does: pushed away looks up (the look-invert settings still apply).
+            let sy = if g.mode == Mode::Walk { -sy } else { sy };
             g.cam_yaw += delta.0 * 0.005 * k * sx;
             g.cam_pitch = (g.cam_pitch + delta.1 * 0.004 * k * sy).clamp(-1.2, 1.4);
             g.pad_aim = false;
@@ -10285,6 +10414,10 @@ impl ApplicationHandler for App {
         // otherwise the view keeps turning with the mouse after the button is up.
         if matches!(event, WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left | MouseButton::Right, .. } | WindowEvent::Focused(false)) {
             g.drag = false;
+        }
+        if matches!(event, WindowEvent::Focused(false)) {
+            g.arms.mouse_fire = false;
+            g.arms.mouse_aim = false;
         }
         match event {
             WindowEvent::CloseRequested => {
@@ -10437,6 +10570,14 @@ impl ApplicationHandler for App {
                     if (sx - x).hypot(sy - y) < 3.0 { g.head.center_seat(); }
                 }
             }
+            // On foot with a weapon in hand, the left button fires and the
+            // right one aims: the same actions as the fire and aim keys.
+            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } if (!consumed && g.shooter_mode()) || (state == ElementState::Released && g.arms.mouse_fire) => {
+                g.arms.mouse_fire = state == ElementState::Pressed && g.shooter_mode();
+            }
+            WindowEvent::MouseInput { state, button: MouseButton::Right, .. } if (!consumed && g.shooter_mode()) || (state == ElementState::Released && g.arms.mouse_aim) => {
+                g.arms.mouse_aim = state == ElementState::Pressed && g.shooter_mode();
+            }
             // In the cockpit, a click on a control works it (see `hot_click`).
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } if if state == ElementState::Pressed { !consumed && g.hotspot_under_mouse().is_some() } else { g.hot_press.is_some() } => {
                 g.hot_click(state == ElementState::Pressed);
@@ -10494,6 +10635,9 @@ impl ApplicationHandler for App {
                     // (A cockpit control under the mouse took it.)
                 } else if g.mode == Mode::Fly && g.cam_mode == 1 && !g.crashed {
                     g.head.zoom_by(d);
+                } else if g.mode == Mode::Walk && d.abs() > 0.3 {
+                    // The wheel on foot: the next or previous weapon (as the key does).
+                    g.cycle_weapon(d < 0.0);
                 } else {
                     g.cam_dist = (g.cam_dist * (1.0 - d * 0.1)).clamp(6.0, 400.0);
                 }

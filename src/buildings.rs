@@ -81,6 +81,8 @@ pub struct Parked {
     /// (tile frame): a solid hit rolls a parked car away from the impact.
     pub shift: Vec3,
     pub bump: Vec3,
+    /// Hit points lost to the player's weapons (see `arms::CAR_HEALTH`).
+    pub wear: f32,
 }
 
 pub struct BuildingData {

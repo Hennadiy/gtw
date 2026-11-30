@@ -61,6 +61,7 @@ cargo build --release --locked
 
 - **Ground play:** start on foot anywhere; walk, run, sprint, jump, step up kerbs, and climb or slide on slopes. Six surface classes (asphalt, concrete, gravel, grass, sand, snow/ice) change grip, speed, and footstep audio, and weather modifies them.
 - **Cars:** take any of the eight existing road vehicles while parked or moving, drive them with single-body arcade physics, drift with the handbrake, shove other cars aside in solid two-way collisions, and get out again. Leave a moving car at speed and the car carries on alone while the body lands, rolls and gets back up.
+- **Ground weapons:** carry a rifle and a rocket launcher on foot, aimed over the shoulder or in first person. Shots hit people, cars, walls and the ground; cars smoke, catch fire and explode, and can chain-react; rockets break buildings, knock trees down and leave craters, and the crowd and the wanted level react. See [docs/weapons.md](docs/weapons.md).
 - **Bailout:** leave any flyable aircraft in flight (jump, door, or ejection seat), freefall with tracking, open and steer a ram-air canopy, and land on foot while the empty aircraft flies on and comes down clear of you. Water landings are defined without swimming yet; see [docs/bailout.md](docs/bailout.md).
 - **Flight:** the upstream aircraft, cockpits, systems, and flight model: Cessna 172RG, Robin DR400, Beechcraft A36 Bonanza, Boeing 747, Gulfstream G650, F/A-18, F-4, F-22, Concorde, SR-71, Starship, and downloadable [FlightGear aircraft](https://wiki.flightgear.org/FGAddon).
 - **World:** real elevation, OpenStreetMap roads and buildings, ESA WorldCover land cover, satellite imagery, real METAR weather, seasonal and live snow, and a satellite/road minimap.
@@ -96,6 +97,12 @@ All bindings can be customized in **Settings → Controls**, which has separate 
 | Jump | `Space` |
 | Get in / interact | `E` |
 | First / third person | `V` |
+| Next weapon (unarmed, rifle, rocket launcher) | `X` or mouse wheel |
+| Fire | `F` or left mouse button |
+| Aim (hold) | `Q` or right mouse button |
+| Reload | `Z` |
+
+With a weapon in hand, the mouse turns the view and the body follows it, and `A`/`D` step sideways.
 
 ### In a car
 
@@ -189,7 +196,7 @@ GTW is a fork of [FableFlight](https://github.com/Rolandjg/fableflight) and keep
 
 ## Roadmap
 
-GTW is built one feature at a time, and the [issue tracker](https://github.com/galatolofederico/gtw/issues) is the source of truth. Planned and in-progress work includes vehicle damage and handling, richer cars and characters, traffic AI, pedestrians, ground weapons, police and wanted levels, parachuting, and a more detailed street-level world.
+GTW is built one feature at a time, and the [issue tracker](https://github.com/galatolofederico/gtw/issues) is the source of truth. Planned and in-progress work includes vehicle damage and handling, richer cars and characters, traffic AI, more weapons, police response to the wanted level, parachuting, and a more detailed street-level world.
 
 ## Contributing
 

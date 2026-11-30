@@ -1,0 +1,188 @@
+# Ground weapons
+
+On foot the player carries two weapons: a rifle and a rocket launcher. They
+are always available. They do not depend on the arcade setting, and they are
+separate from the aircraft's missiles (`src/weapons.rs`), which stay behind
+arcade mode.
+
+The model is in `src/arms.rs`: magazines, rate of fire and reloading
+(`Arsenal`), the path a shot takes through the world (`cast`), rocket flight
+(`Rocket`) and a destroyed car's tumble (`Wreck`). It has no GPU, network or
+streamed world, and its unit tests run on synthetic flat ground.
+`src/firefight.rs` connects it to the game: input, hits, explosions, effects,
+sound, drawing and the HUD.
+
+## Controls
+
+| Action | Keyboard | Mouse | Gamepad |
+| --- | --- | --- | --- |
+| Next weapon (unarmed → rifle → launcher) | `X` | wheel | `X` |
+| Fire | `F` | left button | `RT` |
+| Aim (hold) | `Q` | right button | `LT` |
+| Reload | `Z` | | `B` |
+
+These are the foot-context actions `fire`, `aim`, `weapon_next` and `reload`
+(`bind::FOOT_ACTIONS`, `padmap::FOOT_LAYOUT`), and they can be rebound in
+**Settings → Controls → On foot**. The mouse buttons, the wheel and the pad
+drive the same actions; there is no separate code path.
+
+With a weapon in hand, the game takes the mouse for the view, as it does in
+the cockpit. The body turns with the camera, `W`/`S` walk forward and back,
+`A`/`D` step sideways, and the look keys aim: up raises the view. The camera
+moves over the right shoulder and the crosshair marks the middle of the view.
+Holding aim brings the camera closer, narrows the view from 60° to 42°, slows
+the body to a walk and tightens the spread. Unarmed, the keyboard steers the
+body as before. In first person the weapon is held low on the right of the
+view and comes up under its middle to aim.
+
+Shots go where the crosshair points. A ray from the camera finds the aim
+point, and the round or rocket then flies from the weapon's muzzle to it. A
+wall right beside the player therefore stops the shot, even if the camera
+can see past it.
+
+## The weapons
+
+Both weapons are generic and fictional, not models of a real product. The
+figures are game figures within the range of their real classes.
+
+| | Rifle | Rocket launcher |
+| --- | --- | --- |
+| Class | 5.56 mm-class carbine | reloadable shoulder-fired rocket |
+| Magazine / spare at start / most spare | 30 / 180 / 300 | 1 / 9 / 20 |
+| Rate | about 650 rounds/min, automatic | one per trigger pull |
+| Reload | 2.3 s | 2.6 s |
+| Range | 420 m | 95 m/s for 4.6 s, then it self-destructs |
+| Spread, from the hip / aimed | 1.6° / 0.34°, plus up to 1.7° of bloom | 0.7° / 0.17° |
+
+The last round in the magazine starts a reload automatically. Pulling the
+trigger on an empty weapon reloads it, or clicks when there is nothing left
+to load. Switching weapons cancels a reload in progress.
+
+For reference, a real carbine fires at 600-900 rounds/min from a 30-round
+magazine. A WWII bazooka rocket left the tube at about 80 m/s, and an RPG-7
+grenade at about 115 m/s before its sustainer.
+
+The rocket drops at 0.35 g, because its motor holds most of its weight up.
+It explodes on the first person, car, wreck, wall, ground or tree trunk it
+meets.
+
+## Hits
+
+**People.** A body is a capsule from the feet to the top of the head, 0.28 m
+round (`pedestrians::ray`). A rifle round takes 38 hit points, so three kill.
+Hits go through the crowd's own `hurt` path: hit pose, down or dead pose,
+screams and reactions. Every hit also reports a witness by the player, so
+the wanted level rises as it does when running someone over. Shots fired
+nearby startle the crowd (`World::crowd_gunfire`).
+
+**Cars.** Shots stop on the same oriented boxes the player's body and car
+collide with (`World::traffic_bodies_near`), using each model's roof height.
+A car has 100 hit points against weapons, and a rifle round takes 7. Each hit
+throws sparks and sometimes glass, slows a moving car, and makes it brake. A
+car below 55 smokes from the bonnet. At 0 it catches fire: it leaves the
+traffic and becomes a burning `Wreck`. It goes up 3.5-6 s later, or sooner if
+it is shot again or caught in a blast. The player's own car, left standing,
+can be shot and destroyed the same way.
+
+**Walls and ground.** A round throws grit off a wall, with sparks on stone,
+and soil, or powder snow, off the ground. Bullets do no structural damage.
+
+## Explosions
+
+`Game::explode` handles a rocket's warhead and a car's fuel (`CAR_BLAST`,
+slightly weaker). Each explosion produces:
+
+- a short flash, a fireball a few metres across, burning fragments, and
+  smoke rising off it, plus dust thrown out low when it hits the ground or
+  a wall;
+- a light flash and a boom, quieter with distance;
+- damage to people inside 9 m: always fatal inside 3 m, then falling off to
+  nothing at the edge. They are thrown away from the blast, and witnesses
+  report the player;
+- damage to cars: inside about 3 m they go up at once and are thrown into the
+  air with a tumble; further off they are damaged and pushed, and may catch
+  fire with a short fuse. Burning cars nearby go up soon after, so a street
+  of parked cars can chain-react. Burnt-out wrecks are thrown about;
+- damage to the player on foot, including from their own rocket. Shooting a
+  wall at your feet hurts. The player is also knocked back;
+- damage to buildings: the building it went off against breaks round the
+  blast through the aircraft's destruction system (`Game::break_building`,
+  4 MJ against `destruct::resistance`). A shed or garage collapses, a house
+  loses a corner, and anything bigger gets a hole. Small, low buildings
+  (sheds, garages) beside the blast come down too. Under the photorealistic
+  3D tiles, the building is cut out of the mesh as it is for an aircraft;
+- trees within 5 m knocked over, and a scorched crater in open ground.
+
+## Wrecks
+
+A destroyed car is a `Wreck` owned by the game, not the tile's traffic. While
+it burns before going up, it keeps its paint and rolls to a stop. When it
+explodes it is thrown up a few metres with a tumble, bounces, and settles flat
+on its wheels or its roof. The shader chars it to a mottled black and rust
+(`inst.wgsl`, negative `ext.z`), crumples the body, and turns off its glass
+reflections and lamps. Flames lick over the roof and up the flanks for 28 s,
+and smoke rises for longer.
+
+Wrecks are solid to the player's car and body (`TrafficKind::Wreck`). They
+are cleared after 150 s or once 900 m away, and at most 24 are kept. A wreck
+waits while the ground under it is still loading, so it never falls through
+the world.
+
+## HUD and save
+
+The weapon panel sits above the health panel. It shows the weapon, the rounds
+in the magazine and in reserve, a reload bar, and "Out of ammo". The
+crosshair opens with the spread.
+
+The weapon in hand, each weapon's loaded and spare rounds, and the wanted
+level are player state. They are saved in the resume snapshot (schema version
+2, `save::SavedArms`). Version 1 saves still load, with a fresh arsenal. A
+weapon this build does not know, or a wanted level that is not a number, makes
+the save corrupt, so it is ignored. Rockets in flight and wrecks are not
+saved.
+
+## Verification
+
+- `cargo test` covers the model and its integration with unit tests:
+  - `arms`: the ray against the ground, walls and car boxes, shots from
+    inside a footprint or under a canopy, rate of fire and reloading,
+    single-shot and empty behaviour, weapon switching, save clamping, spread,
+    rocket drop, a wreck's throw and settle, a wreck waiting for the ground,
+    blast fall-off, mesh sizes;
+  - `pedestrians`: the first person on the line is hit, three rounds kill,
+    witnesses are reported, the dead are passed over, and a blast kills
+    nearby while sparing people further off;
+  - `avatar`: both hands on the weapon, which points exactly where it is
+    aimed, at several pitches and speeds;
+  - `save`: weapons round-trip, version 1 saves still load, bad records are
+    rejected.
+- `cargo test --test gtw_smoke` runs `--firefight` headless on flat ground.
+  The script takes the rifle to the nearest car (or puts a standing one down
+  if there is none), fires until it catches fire and goes up, then fires a
+  rocket and checks that the save carries the weapons. Traffic is solid only
+  when it is drawn, so this run uses `--graphics low`: very low turns cars
+  off.
+- `--firefight` was also run online in central Buenos Aires. It found a moving
+  car, set it alight and blew it up, then fired its rocket into a building
+  and broke the building. Screenshots were checked for the held poses from
+  the side and three-quarter, the over-the-shoulder and first-person views,
+  flames and smoke on a burning car, the explosion, the charred wreck, and the
+  crater.
+
+## Limitations
+
+- No bullet penetration, ricochets or bullet drop. Bullets do not damage
+  trees.
+- No persistent bullet holes or scorch marks on walls. Only open ground keeps
+  a crater, and craters share the world's eight-crater list.
+- Car damage is a single hit-point pool: no individual doors, tyres or glass.
+- Under the photorealistic 3D tiles, walls are found by marching against the
+  mesh's top surface, a height field: overhangs, arcades and tree crowns
+  count as solid down to the ground. A building a rocket has broken becomes
+  the destruction system's loose pieces, and shots then pass through them.
+- People who are hit play the crowd's rigid hit, down and dead poses, not a
+  ragdoll.
+- Weapons cannot be used from a car or in flight. No ammunition pickups yet:
+  spare rounds only go down.
+- Police do not respond. The wanted level rises and decays as before, and is
+  now saved.

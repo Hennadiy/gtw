@@ -1082,10 +1082,9 @@ pub fn step(net: &RoadNet, peds: &mut Vec<Ped>, dt: f32, up: Vec3, cars: &[Car],
     events
 }
 
-/// A weapon hit hook: the nearest pedestrian to `pos` within `radius` in the
-/// direction `dir` takes the blow. There is no ground-weapon system in this
-/// checkout; a future one calls this (or `World::crowd_weapon_hit`) and its
-/// existing damage, death and wanted reactions follow.
+/// A coarse weapon hit hook: the nearest pedestrian to `pos` within `radius`
+/// in the direction `dir` takes the blow. The ground weapons use the exact
+/// body test instead ([`ray`] and [`shoot`], see `firefight.rs`).
 pub fn weapon_hit(net: &RoadNet, peds: &mut [Ped], pos: Vec3, dir: Vec3, radius: f32, power: f32, up: Vec3) -> Option<(Vec3, bool)> {
     let dir = dir.normalize_or_zero();
     let mut best: Option<(f32, usize)> = None;
@@ -1112,6 +1111,134 @@ pub fn weapon_hit(net: &RoadNet, peds: &mut [Ped], pos: Vec3, dir: Vec3, radius:
     let mut events = Vec::new();
     hurt(&mut peds[i], power, Cause::Weapon, pos, true, &mut events, me, 20.0);
     Some((me, peds[i].state == State::Dead))
+}
+
+/// The pedestrian a ray from `from` along `dir` (tile frame) meets first
+/// within `max` metres: (distance, index). The body is a capsule from the
+/// feet to the top of the head, 0.28 m round; a body on the ground is a
+/// low, wide one. The dead are passed over.
+pub fn ray(net: &RoadNet, peds: &[Ped], from: Vec3, dir: Vec3, max: f32, up: Vec3) -> Option<(f32, usize)> {
+    let dir = dir.normalize_or_zero();
+    if dir == Vec3::ZERO || !(max > 0.0) {
+        return None;
+    }
+    let mut best: Option<(f32, usize)> = None;
+    for (i, p) in peds.iter().enumerate() {
+        if p.state == State::Dead {
+            continue;
+        }
+        let Some(q) = pose(net, p, up) else { continue };
+        // Cheap reject: nowhere near the line.
+        let d = q.pos - from;
+        let along = d.dot(dir);
+        if along < -1.0 || along > max + 2.0 || (d - dir * along).length() > 2.5 {
+            continue;
+        }
+        let (a, b, r) = if q.lying > 0.5 {
+            // (lying: a low, wide shape round where the body is down)
+            (q.pos + up * 0.15, q.pos + up * 0.3, 0.6 * q.scale)
+        } else {
+            (q.pos + up * 0.25, q.pos + up * (1.55 * q.scale), 0.28)
+        };
+        if let Some(t) = ray_capsule(from, dir, a, b, r) {
+            if t <= max && best.is_none_or(|(bt, _)| t < bt) {
+                best = Some((t, i));
+            }
+        }
+    }
+    best
+}
+
+/// A ray (unit `dir`) against a capsule from `a` to `b` of radius `r`: the
+/// distance at which it enters, if it does.
+fn ray_capsule(o: Vec3, dir: Vec3, a: Vec3, b: Vec3, r: f32) -> Option<f32> {
+    // Sample the ray finely around its closest approach to the segment: a
+    // capsule is small, so a few refinement passes are exact to a millimetre.
+    let ab = b - a;
+    let len2 = ab.length_squared().max(1e-6);
+    let dist2 = |t: f32| {
+        let p = o + dir * t;
+        let s = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
+        (p - (a + ab * s)).length_squared()
+    };
+    // Closest approach of the ray to the segment's middle as a start, then a
+    // golden-section search over a window round it.
+    let mid = (a + b) * 0.5;
+    let t_mid = (mid - o).dot(dir).max(0.0);
+    let half = ab.length() * 0.5 + r + 0.5;
+    let (mut lo, mut hi) = ((t_mid - half).max(0.0), t_mid + half);
+    for _ in 0..40 {
+        let m1 = lo + (hi - lo) * 0.382;
+        let m2 = lo + (hi - lo) * 0.618;
+        if dist2(m1) < dist2(m2) {
+            hi = m2;
+        } else {
+            lo = m1;
+        }
+    }
+    let tc = 0.5 * (lo + hi);
+    if dist2(tc) > r * r {
+        return None;
+    }
+    // Back towards the shooter to the surface.
+    let (mut a_t, mut b_t) = ((tc - r - 0.5).max(0.0), tc);
+    if dist2(a_t) <= r * r {
+        return Some(a_t);
+    }
+    for _ in 0..24 {
+        let m = 0.5 * (a_t + b_t);
+        if dist2(m) <= r * r {
+            b_t = m;
+        } else {
+            a_t = m;
+        }
+    }
+    Some(b_t)
+}
+
+/// A bullet (or a blow) from the player strikes pedestrian `i`: the same
+/// damage, death and reaction path as a car, and anyone near enough sees it.
+/// Returns where the body is and whether the hit was fatal.
+pub fn shoot(net: &RoadNet, peds: &mut [Ped], i: usize, power: f32, from: Vec3, up: Vec3, events: &mut Vec<Event>) -> Option<(Vec3, bool)> {
+    let me = pose(net, peds.get(i)?, up)?.pos;
+    hurt(&mut peds[i], power, Cause::Weapon, from, true, events, me, 6.0);
+    events.push(Event::Witness { pos: me, cause: Cause::Weapon, by_player: true });
+    let mut budget = 2u8;
+    emit_voice(events, me, Voice::Scream, me, &mut budget);
+    Some((me, peds[i].state == State::Dead))
+}
+
+/// An explosion at `centre` (tile frame): everyone inside `radius` is hurt by
+/// `damage(distance)` and thrown away from it. Returns how many were killed.
+pub fn blast(net: &RoadNet, peds: &mut [Ped], centre: Vec3, radius: f32, by_player: bool, up: Vec3, damage: &dyn Fn(f32) -> f32, events: &mut Vec<Event>) -> usize {
+    let mut killed = 0;
+    let mut hurt_any = false;
+    let mut budget = 4u8;
+    for p in peds.iter_mut() {
+        if p.state == State::Dead {
+            continue;
+        }
+        let Some(q) = pose(net, p, up) else { continue };
+        let d = (q.pos + up * 0.9 - centre).length();
+        if d > radius {
+            continue;
+        }
+        let amount = damage(d);
+        if amount <= 0.0 {
+            continue;
+        }
+        // (the blast throws harder than a car: speed feeds the shove)
+        hurt(p, amount, Cause::Weapon, centre, by_player, events, q.pos, 30.0);
+        hurt_any = true;
+        if p.state == State::Dead {
+            killed += 1;
+        }
+        emit_voice(events, q.pos, Voice::Scream, q.pos, &mut budget);
+    }
+    if by_player && hurt_any {
+        events.push(Event::Witness { pos: centre, cause: Cause::Weapon, by_player: true });
+    }
+    killed
 }
 
 /// The far meshes: a torso, head, two legs and two arms in one rigid low-poly
@@ -1380,6 +1507,41 @@ mod tests {
             face: None,
             called: false,
         }
+    }
+
+    #[test]
+    fn a_shot_hits_the_first_person_on_its_line_and_a_blast_hurts_those_near() {
+        let n = net(vec![straight(300.0, true)]);
+        let mut peds = vec![placed(0, 100.0, true, 1, false), placed(0, 110.0, true, 1, false), placed(0, 200.0, true, 1, false)];
+        let a = pose(&n, &peds[0], up()).unwrap().pos;
+        let b = pose(&n, &peds[1], up()).unwrap().pos;
+        let along = (b - a).normalize();
+        // From 20 m back along the pavement, at chest height: the nearer one.
+        let from = a - along * 20.0 + up() * 1.2;
+        let (t, i) = ray(&n, &peds, from, along, 100.0, up()).expect("someone is hit");
+        assert_eq!(i, 0);
+        assert!((t - 19.72).abs() < 0.05, "the body's surface, 0.28 m short of its middle: {t}");
+        // Over their heads, or short of them, nobody.
+        assert!(ray(&n, &peds, from + up() * 1.0, along, 100.0, up()).is_none());
+        assert!(ray(&n, &peds, from, along, 15.0, up()).is_none());
+        // Three rifle rounds kill, through the crowd's own damage path, and
+        // the player is seen doing it.
+        let mut ev = Vec::new();
+        for _ in 0..3 {
+            shoot(&n, &mut peds, 0, crate::arms::RIFLE.damage, from, up(), &mut ev);
+        }
+        assert_eq!(peds[0].state, State::Dead);
+        assert!(ev.iter().any(|e| matches!(e, Event::Died { by_player: true, cause: Cause::Weapon, .. })));
+        assert!(ev.iter().any(|e| matches!(e, Event::Witness { by_player: true, .. })));
+        // The dead are passed over: the next shot finds the one behind.
+        assert_eq!(ray(&n, &peds, from, along, 100.0, up()).map(|h| h.1), Some(1));
+        // A rocket going off beside the second kills it; the one 90 m on is untouched.
+        let mut ev = Vec::new();
+        let killed = blast(&n, &mut peds, b + up() * 0.5, crate::arms::BLAST_RADIUS as f32, true, up(), &|d| crate::arms::blast_damage(d as f64, 1.0, crate::arms::BLAST_RADIUS), &mut ev);
+        assert_eq!(killed, 1);
+        assert_eq!(peds[1].state, State::Dead);
+        assert_eq!(peds[2].health, 100.0);
+        assert!(ev.iter().any(|e| matches!(e, Event::Witness { by_player: true, .. })));
     }
 
     #[test]

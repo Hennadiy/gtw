@@ -79,11 +79,13 @@ tiles:
 - a car approaching at more than 8 m/s: someone close and in its path starts to
   flee.
 
-The aircraft's ground blasts call `World::crowd_gunfire`; there is no ground
-weapon system in this checkout, so `World::crowd_weapon_hit` and `World::crowd_police`
-are ready for it (and are exercised by tests and the crowd check). A witness event
-feeds `Game::crowd_wanted`, shown as a "Wanted" line in the ground HUD. It decays
-after 30 s; no police chase or wanted save state is implemented.
+The aircraft's ground blasts and the player's ground weapons call
+`World::crowd_gunfire`. The ground weapons hit people through
+`World::crowd_ray`/`crowd_shoot` and blasts through `World::crowd_blast`, all on
+the crowd's own damage path (see [weapons.md](weapons.md)). `World::crowd_police`
+is ready for a police system. A witness event feeds `Game::crowd_wanted`, shown
+as a "Wanted" line in the ground HUD. It decays after 30 s and is saved with
+the weapons; no police chase is implemented.
 
 ## Impacts, damage and death
 
@@ -146,12 +148,11 @@ witnesses report a crime.
 - OSM land use and transit stations are not available in `BuildingData`; the
   district mix is inferred from the road network, there is no explicit station
   crowd, and junction groups stand in for public-space gatherings.
-- The crowd reacts to aircraft ground blasts and to the public
-  `World::crowd_gunfire`/`crowd_weapon_hit` hooks, but no ground weapon or
-  police implementation exists in this checkout.
+- The crowd reacts to aircraft ground blasts and the player's ground weapons,
+  but there is no police force yet.
 - Street furniture avoidance uses the lamp/signal spacing constants rather
   than the exact mesh furniture, and parked-car avoidance covers the kerbside
   cars the tile already keeps.
 - The down/death pose is a rigid tip-over, not a multi-body ragdoll.
 - Traffic does not brake for people in the zebra: people wait for a gap.
-- Wanted state is a transient HUD hook, not saved, and no police respond.
+- The wanted level is saved with the weapons, but no police respond to it.

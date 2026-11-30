@@ -200,8 +200,10 @@ pub const ACTIONS: &[Action] = &[
     Action { id: "flight_panel", key: KeyCode::Tab, keyboard: false },
 ];
 
-/// On foot: move, look, sprint, jump, interact and the first-person toggle.
-/// Camera, HUD, minimap, pause and the rest are global and work here too.
+/// On foot: move, look, sprint, jump, interact, the first-person toggle and
+/// the weapons (the mouse's buttons and wheel drive the same actions; see
+/// `firefight.rs`). Camera, HUD, minimap, pause and the rest are global and
+/// work here too.
 pub const FOOT_ACTIONS: &[Action] = &[
     act("move_forward", KeyCode::KeyW),
     act("move_back", KeyCode::KeyS),
@@ -215,6 +217,10 @@ pub const FOOT_ACTIONS: &[Action] = &[
     act("jump", KeyCode::Space),
     act("interact", KeyCode::KeyE),
     act("first_person", KeyCode::KeyV),
+    act("fire", KeyCode::KeyF),
+    act("aim", KeyCode::KeyQ),
+    act("weapon_next", KeyCode::KeyX),
+    act("reload", KeyCode::KeyZ),
 ];
 
 /// In a car: throttle, brake, steering, the handbrake, getting out and bailing

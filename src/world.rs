@@ -152,6 +152,9 @@ pub struct TakenCar {
 pub enum TrafficKind {
     Moving,
     Parked,
+    /// A burnt-out car (`arms::Wreck`, owned by the game): solid, but not
+    /// part of any tile's traffic.
+    Wreck,
 }
 
 /// One car as the player's physics sees it: an oriented box in the planet frame.
@@ -206,6 +209,14 @@ pub enum CrowdEventKind {
     Died { cause: pedestrians::Cause, by_player: bool },
     /// Someone reported an offence: the police/wanted hook.
     Witness { cause: pedestrians::Cause, by_player: bool },
+}
+
+/// One pedestrian, for the length of a frame: its tile and its place in
+/// that tile's crowd.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PedRef {
+    pub tile: TileId,
+    pub index: usize,
 }
 
 /// One crowd event at a point in the planet frame.
@@ -268,6 +279,12 @@ pub struct BHit {
     pub idx: usize,
     /// footprint area (m²)
     pub area: f32,
+}
+
+impl BHit {
+    fn kind_building(&self) -> bool {
+        !self.bridge
+    }
 }
 
 /// A standing tree, as the physics sees it.
@@ -466,6 +483,9 @@ pub struct World {
     crowd_alarms: Vec<CrowdAlarm>,
     /// how loud the nearby crowd murmur is this frame, 0..1
     pub crowd_level: f32,
+    /// Crowd events raised outside the crowd's own step (a shot, a blast),
+    /// handed out with the next `update_crowds`.
+    crowd_pending: Vec<CrowdEvent>,
     /// the `--carjack` smoke run's synthetic traffic tile, kept from eviction
     test_traffic: Option<TileId>,
 }
@@ -487,7 +507,7 @@ impl Frustum {
 impl World {
     pub fn new(loader: Loader, max_zoom: u8) -> Self {
         let photo = Some(Box::new(crate::tiles3d::Photo::new(loader.src.google.clone(), Some(loader.src.clone()))));
-        Self { photo, flat: None, loader, tiles: HashMap::default(), builds: HashMap::default(), frame: 0, in_flight: 0, max_zoom, lod_k: 0.62, reach_k: 1.0, city_k: 1.0, tile_cap: 700, spare_builds: 12, max_build_jobs: 12, tree_far: 3200.0, tree_imp_k: 1.0, cars: (1.0, 2200.0, 1100.0), buildings_on: true, draw: Vec::new(), draw_shore: Vec::new(), draw_b: Vec::new(), wanted: Vec::new(), in_view: Vec::new(), frustum: None, craters: Vec::new(), tree_dims: Vec::new(), tick: 0, stats: (0, 0, 0), last_update: None, uploads: VecDeque::new(), fields: HashMap::default(), ocean: crate::ocean::Ocean::new(), crowd_alarms: Vec::new(), crowd_level: 0.0, test_traffic: None }
+        Self { photo, flat: None, loader, tiles: HashMap::default(), builds: HashMap::default(), frame: 0, in_flight: 0, max_zoom, lod_k: 0.62, reach_k: 1.0, city_k: 1.0, tile_cap: 700, spare_builds: 12, max_build_jobs: 12, tree_far: 3200.0, tree_imp_k: 1.0, cars: (1.0, 2200.0, 1100.0), buildings_on: true, draw: Vec::new(), draw_shore: Vec::new(), draw_b: Vec::new(), wanted: Vec::new(), in_view: Vec::new(), frustum: None, craters: Vec::new(), tree_dims: Vec::new(), tick: 0, stats: (0, 0, 0), last_update: None, uploads: VecDeque::new(), fields: HashMap::default(), ocean: crate::ocean::Ocean::new(), crowd_alarms: Vec::new(), crowd_level: 0.0, crowd_pending: Vec::new(), test_traffic: None }
     }
 
     /// Tiles wanted but not yet asked for (at most 28 are on their way at once).
@@ -1066,6 +1086,63 @@ impl World {
                 pk.shift += shove.as_vec3();
                 pk.bump += velocity.as_vec3();
             }
+            TrafficKind::Wreck => {}
+        }
+    }
+
+    /// A weapon hit on a traffic or parked car: it loses `amount` hit points
+    /// (see `arms::CAR_HEALTH`) and is pushed by `push` (m/s). A moving car
+    /// that is hit brakes and is slowed for good, as by a crash. Returns the
+    /// hit points it has left, or none if the car is no longer there.
+    pub fn damage_traffic(&mut self, body: &TrafficBody, amount: f32, push: DVec3) -> Option<f32> {
+        let Some(BSlot::Ready(b)) = self.builds.get_mut(&body.tile) else { return None };
+        let push = if push.is_finite() { push.as_vec3() } else { Vec3::ZERO };
+        let amount = if amount.is_finite() { amount.max(0.0) } else { 0.0 };
+        match body.kind {
+            TrafficKind::Moving => {
+                let car = b.cars.get_mut(body.index).filter(|c| c.model == body.model)?;
+                car.wear = (car.wear + amount).min(crate::arms::CAR_HEALTH);
+                car.bump += push;
+                car.hurt = (car.hurt + amount * 0.004).clamp(0.0, 1.0);
+                car.v *= 0.85;
+                car.yield_t = car.yield_t.max(2.0);
+                Some(crate::arms::CAR_HEALTH - car.wear)
+            }
+            TrafficKind::Parked => {
+                let pk = b.parked.get_mut(body.index).filter(|p| p.model == body.model)?;
+                pk.wear = (pk.wear + amount).min(crate::arms::CAR_HEALTH);
+                pk.bump += push;
+                Some(crate::arms::CAR_HEALTH - pk.wear)
+            }
+            TrafficKind::Wreck => None,
+        }
+    }
+
+    /// Hit points a car has left against weapons.
+    pub fn traffic_health(&self, body: &TrafficBody) -> Option<f32> {
+        let Some(BSlot::Ready(b)) = self.builds.get(&body.tile) else { return None };
+        let wear = match body.kind {
+            TrafficKind::Moving => b.cars.get(body.index).filter(|c| c.model == body.model)?.wear,
+            TrafficKind::Parked => b.parked.get(body.index).filter(|p| p.model == body.model)?.wear,
+            TrafficKind::Wreck => return None,
+        };
+        Some(crate::arms::CAR_HEALTH - wear)
+    }
+
+    /// Take a destroyed car out of its tile's traffic (it becomes a wreck the
+    /// game owns). Returns whether it was there to take.
+    pub fn remove_traffic(&mut self, body: &TrafficBody) -> bool {
+        let Some(BSlot::Ready(b)) = self.builds.get_mut(&body.tile) else { return false };
+        match body.kind {
+            TrafficKind::Moving if b.cars.get(body.index).is_some_and(|c| c.model == body.model) => {
+                b.cars.swap_remove(body.index);
+                true
+            }
+            TrafficKind::Parked if b.parked.get(body.index).is_some_and(|p| p.model == body.model) => {
+                b.parked.swap_remove(body.index);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1350,6 +1427,12 @@ impl World {
         b.footprints.get(idx).filter(|f| f.alive).map(|f| (f.base as f64, f.top as f64, f.area))
     }
 
+    /// The middle of a standing building's footprint, at its base.
+    pub fn building_centre(&self, tile: TileId, idx: usize) -> Option<DVec3> {
+        let Some(BSlot::Ready(b)) = self.builds.get(&tile) else { return None };
+        b.footprints.get(idx).filter(|f| f.alive && f.kind == 0).map(|f| b.center + f.center.as_dvec3())
+    }
+
     pub fn buildings_near(&self, p: DVec3, r: f64, max_area: f32) -> Vec<(TileId, usize)> {
         let (lat, lon, _) = geo::pos_to_lla(p);
         let id = TileId::at(lat, lon, DATA_ZOOM);
@@ -1516,6 +1599,117 @@ impl World {
         None
     }
 
+    /// The pedestrian a ray meets first within `max` metres (planet frame):
+    /// the distance and which one, for [`World::crowd_shoot`].
+    pub fn crowd_ray(&self, from: DVec3, dir: DVec3, max: f64) -> Option<(f64, PedRef)> {
+        if !from.is_finite() || !dir.is_finite() || !(max > 0.0) {
+            return None;
+        }
+        let mut best: Option<(f64, PedRef)> = None;
+        for (id, slot) in self.builds.iter() {
+            let BSlot::Ready(b) = slot else { continue };
+            // (the ray's segment against the tile's circle)
+            let along = (b.center - from).dot(dir).clamp(0.0, max);
+            if (from + dir * along - b.center).length() > b.radius + 5.0 {
+                continue;
+            }
+            let Some(peds) = b.peds.as_ref() else { continue };
+            let up = b.center.normalize().as_vec3();
+            let local = (from - b.center).as_vec3();
+            if let Some((t, i)) = pedestrians::ray(&b.net, peds, local, dir.as_vec3(), max as f32, up) {
+                let t = t as f64;
+                if best.is_none_or(|(bt, _)| t < bt) {
+                    best = Some((t, PedRef { tile: *id, index: i }));
+                }
+            }
+        }
+        best
+    }
+
+    /// The player's shot hits a pedestrian found by [`World::crowd_ray`]:
+    /// `power` hit points, through the crowd's own damage and witness path.
+    /// Returns where the body is and whether it died.
+    pub fn crowd_shoot(&mut self, who: PedRef, power: f32, from: DVec3) -> Option<(DVec3, bool)> {
+        let Some(BSlot::Ready(b)) = self.builds.get_mut(&who.tile) else { return None };
+        let peds = b.peds.as_mut()?;
+        let up = b.center.normalize().as_vec3();
+        let mut events = Vec::new();
+        let (pos, dead) = pedestrians::shoot(&b.net, peds, who.index, power, (from - b.center).as_vec3(), up, &mut events)?;
+        let center = b.center;
+        self.queue_crowd_events(center, events);
+        let at = center + pos.as_dvec3();
+        self.add_crowd_alarm(at, pedestrians::AlarmKind::Impact, 1.0);
+        Some((at, dead))
+    }
+
+    /// An explosion among the crowd: everyone within `radius` of `centre`
+    /// takes `damage(distance)`. Returns how many died.
+    pub fn crowd_blast(&mut self, centre: DVec3, radius: f64, by_player: bool, damage: &dyn Fn(f64) -> f32) -> usize {
+        if !centre.is_finite() || !(radius > 0.0) {
+            return 0;
+        }
+        let mut killed = 0;
+        let mut queued = Vec::new();
+        for (_id, slot) in self.builds.iter_mut() {
+            let BSlot::Ready(b) = slot else { continue };
+            if (b.center - centre).length() > radius + b.radius {
+                continue;
+            }
+            let Some(peds) = b.peds.as_mut() else { continue };
+            let up = b.center.normalize().as_vec3();
+            let mut events = Vec::new();
+            killed += pedestrians::blast(&b.net, peds, (centre - b.center).as_vec3(), radius as f32, by_player, up, &|d| damage(d as f64), &mut events);
+            queued.push((b.center, events));
+        }
+        for (c, ev) in queued {
+            self.queue_crowd_events(c, ev);
+        }
+        self.add_crowd_alarm(centre, pedestrians::AlarmKind::Gunfire, 2.0);
+        killed
+    }
+
+    /// Which of our buildings a shot that stopped on the 3D tiles' mesh at
+    /// `p` went into, if any: the footprint under it, where the mesh stands
+    /// well above the bare ground (a wall or a roof, not the street).
+    pub fn mesh_building_at(&self, p: DVec3) -> Option<(TileId, usize)> {
+        let (lat, lon, alt) = geo::pos_to_lla(p);
+        if !self.hidden(lat, lon) {
+            return None;
+        }
+        let f = self.footprint_at(lat, lon)?;
+        let bare = self.terrain_ground(lat, lon).map_or(f.base, |g| g.h);
+        (f.kind_building() && alt > bare + 1.0 && alt <= f.top + 2.0).then_some((f.tile, f.idx))
+    }
+
+    fn queue_crowd_events(&mut self, center: DVec3, events: Vec<pedestrians::Event>) {
+        for e in events {
+            let ev = match e {
+                pedestrians::Event::Footstep { .. } => continue,
+                pedestrians::Event::Voice { pos, kind } => CrowdEvent { pos: center + pos.as_dvec3(), kind: CrowdEventKind::Voice(kind) },
+                pedestrians::Event::Impact { pos, cause, speed, by_player } => CrowdEvent { pos: center + pos.as_dvec3(), kind: CrowdEventKind::Impact { cause, speed, by_player, damage: 0.0 } },
+                pedestrians::Event::Died { pos, cause, by_player } => CrowdEvent { pos: center + pos.as_dvec3(), kind: CrowdEventKind::Died { cause, by_player } },
+                pedestrians::Event::Witness { pos, cause, by_player } => CrowdEvent { pos: center + pos.as_dvec3(), kind: CrowdEventKind::Witness { cause, by_player } },
+            };
+            if self.crowd_pending.len() < 64 {
+                self.crowd_pending.push(ev);
+            }
+        }
+    }
+
+    /// The building (or bridge deck) whose solid volume holds a point: what
+    /// a shot stops against. Where the 3D tiles are drawn over our buildings
+    /// their mesh is the solid (its surface is `World::ground`, roofs and
+    /// all), as it is for the player, and our footprints are not.
+    pub fn solid_at(&self, p: DVec3) -> Option<(TileId, usize)> {
+        let (lat, lon, alt) = geo::pos_to_lla(p);
+        if self.hidden(lat, lon) {
+            return None;
+        }
+        let f = self.footprint_at(lat, lon)?;
+        let inside = if f.bridge { alt <= f.top && alt >= f.top - 1.5 } else { alt >= f.base - 0.5 && alt <= f.top };
+        inside.then_some((f.tile, f.idx))
+    }
+
     /// Step the crowds of the tiles around the focus, spawn or clear them by
     /// distance, and drain their events. `hour` is the local hour (0..24), for
     /// the daily rhythm; `player` is the body or car the crowd gives way to.
@@ -1596,11 +1790,14 @@ impl World {
                 }
             }
         }
-        self.crowd_alarms = alarms;
+        // (the alarms this step raised go after the ones carried over)
+        let fresh = std::mem::replace(&mut self.crowd_alarms, alarms);
+        self.crowd_alarms.extend(fresh);
         if self.crowd_alarms.len() > 12 {
             self.crowd_alarms.drain(..self.crowd_alarms.len() - 12);
         }
         self.crowd_level = (near_people as f32 / 26.0).clamp(0.0, 1.0);
+        out.append(&mut self.crowd_pending);
         out
     }
 
@@ -2555,6 +2752,17 @@ impl World {
     }
 }
 
+impl crate::arms::ShotWorld for World {
+    fn ground_alt(&self, p: DVec3) -> Option<f64> {
+        let (lat, lon, _) = geo::pos_to_lla(p);
+        self.ground(lat, lon).map(|g| g.h)
+    }
+
+    fn solid_at(&self, p: DVec3) -> Option<(TileId, usize)> {
+        World::solid_at(self, p)
+    }
+}
+
 /// What character and vehicle physics need from the world. Test worlds can
 /// implement it without a GPU or streamed tiles.
 #[allow(dead_code)]
@@ -3139,7 +3347,7 @@ mod tests {
     fn parked_cars_are_selected_removed_and_faced() {
         let center = geo::lla_to_pos(0.0, 0.0, 0.0);
         let (e, n, up) = geo::enu(center);
-        let mk = |at: DVec3, model| Parked { pos: (at - center).as_vec3(), fwd: n.as_vec3(), up: up.as_vec3(), model, col: [0.5; 3], shift: Vec3::ZERO, bump: Vec3::ZERO };
+        let mk = |at: DVec3, model| Parked { pos: (at - center).as_vec3(), fwd: n.as_vec3(), up: up.as_vec3(), model, col: [0.5; 3], shift: Vec3::ZERO, bump: Vec3::ZERO, wear: 0.0 };
         let mut list = vec![mk(center + e * 2.0, 0), mk(center + e * 5.0, 3), mk(center + n * 1.0, 5)];
         let p = center + e * 1.8;
         let i = nearest_parked(center, &list, p, 3.0).expect("one is in reach");
@@ -3291,7 +3499,7 @@ mod tests {
             Some(BSlot::Ready(b)) => b.center,
             _ => panic!("test tile ready"),
         };
-        let mk = |at: DVec3, model| Parked { pos: (at - center).as_vec3(), fwd: n.as_vec3(), up: up.as_vec3(), model, col: [0.5; 3], shift: Vec3::ZERO, bump: Vec3::ZERO };
+        let mk = |at: DVec3, model| Parked { pos: (at - center).as_vec3(), fwd: n.as_vec3(), up: up.as_vec3(), model, col: [0.5; 3], shift: Vec3::ZERO, bump: Vec3::ZERO, wear: 0.0 };
         if let Some(BSlot::Ready(b)) = w.builds.get_mut(&id) {
             b.parked = vec![mk(p + e * 1.0, 0), mk(p + e * 3.0, 3), mk(p - e * 2.0, 5)];
         }
@@ -3355,7 +3563,7 @@ mod tests {
         };
         let (e, n, up) = geo::enu(origin());
         if let Some(BSlot::Ready(b)) = w.builds.get_mut(&id) {
-            b.parked.push(Parked { pos: (origin() + e * 2.0 - center).as_vec3(), fwd: n.as_vec3(), up: up.as_vec3(), model: 0, col: [0.5; 3], shift: Vec3::ZERO, bump: Vec3::ZERO });
+            b.parked.push(Parked { pos: (origin() + e * 2.0 - center).as_vec3(), fwd: n.as_vec3(), up: up.as_vec3(), model: 0, col: [0.5; 3], shift: Vec3::ZERO, bump: Vec3::ZERO, wear: 0.0 });
         }
         out.clear();
         w.traffic_bodies_near(origin(), 20.0, &mut out);

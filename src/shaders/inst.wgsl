@@ -21,8 +21,9 @@ fn world(p: vec3f, w: f32, m0: vec4f, m1: vec4f, m2: vec4f) -> vec3f {
   return vec3f(dot(m0, v), dot(m1, v), dot(m2, v));
 }
 
-// The player's car carries its damage in ext.w (negative): the panels pull in
-// and ripple in the body's own frame. Traffic (ext.w = 1) is untouched.
+// The player's car (and a wreck) carries its damage in ext.w (negative): the
+// panels pull in and ripple in the body's own frame. Traffic (ext.w = 1) is
+// untouched.
 fn crumple_body(p: vec3f, amt: f32) -> vec3f {
   let k = clamp(amt, 0.0, 1.0);
   let s = 0.5 + 0.5 * sin(p.z * 2.3 + p.x * 1.7);
@@ -128,21 +129,33 @@ fn crumple_body(p: vec3f, amt: f32) -> vec3f {
     let chrome = step(0.86, m) * step(m, 0.95);
     // The player's car puts its brake pedal in ext.z: the tail lights flare.
     let brake = clamp(in.ext.z, 0.0, 1.0);
+    // A burnt-out wreck (arms.rs) puts a negative ext.z: paint, glass and
+    // trim are charred to a dull, mottled black and rust, nothing shines
+    // and no lamp lights.
+    let burnt = clamp(-in.ext.z, 0.0, 1.0);
     var albedo = mix(in.col.rgb, in.tint.rgb, paint);
+    if (burnt > 0.0) {
+      let n = textureSampleLevel(t_noise, s_repeat, in.L * 0.9 + 0.21, 0.0);
+      let n2 = textureSampleLevel(t_noise, s_repeat, in.L * 3.1, 0.0);
+      let soot = vec3f(0.028, 0.025, 0.023) * (0.55 + 0.9 * n2.r);
+      let rust = vec3f(0.16, 0.065, 0.03) * (0.6 + 0.6 * n2.g);
+      albedo = mix(albedo, mix(soot, rust, smoothstep(0.55, 0.8, n.g) * (1.0 - glass)), burnt);
+    }
+    let shine = 1.0 - burnt;
     let R = reflect(V, N);
     let ndv = max(dot(-V, N), 0.0);
-    let f0 = paint * 0.05 + glass * 0.08 + head * 0.08 + chrome * 0.55;
-    let fres = f0 + (1.0 - f0) * pow(1.0 - ndv, 5.0) * (paint * 0.6 + glass + head * 0.5 + chrome);
+    let f0 = (paint * 0.05 + glass * 0.08 + head * 0.08 + chrome * 0.55) * shine;
+    let fres = f0 + (1.0 - f0) * pow(1.0 - ndv, 5.0) * (paint * 0.6 + glass + head * 0.5 + chrome) * shine;
     let Hh = normalize(G.sun_dir.xyz - V);
-    let spec = pow(max(dot(N, Hh), 0.0), 220.0) * (paint + glass + chrome) * 2.5 * sh;
-    c = shade(in.P, N, albedo * (1.0 - glass * 0.5 - chrome * 0.5));
+    let spec = pow(max(dot(N, Hh), 0.0), 220.0) * (paint + glass + chrome) * 2.5 * sh * shine;
+    c = shade(in.P, N, albedo * (1.0 - (glass * 0.5 + chrome * 0.5) * shine));
     c += sky_lut(normalize(R + l.upn * 0.12)) * fres + l.sun * spec * 0.3;
     // Lights come on at dusk, independent of how bright the sun still is;
     // the player's car switches its own (ext.x: 1 on, -1 off, 0 traffic).
     let dusk = 1.0 - smoothstep(-0.05, 0.12, dot(l.upn, G.sun_dir.xyz));
     let night = select(dusk, step(0.0, in.ext.x), abs(in.ext.x) > 0.5);
-    c += head * vec3f(1.0, 0.95, 0.8) * (0.012 * G.sun_dir.w + 2.2 * night);
-    c += tail * vec3f(1.0, 0.04, 0.02) * (0.06 * G.sun_dir.w + 1.4 * (night + 3.0 * brake * max(night, dusk)));
+    c += head * vec3f(1.0, 0.95, 0.8) * (0.012 * G.sun_dir.w + 2.2 * night) * shine;
+    c += tail * vec3f(1.0, 0.04, 0.02) * (0.06 * G.sun_dir.w + 1.4 * (night + 3.0 * brake * max(night, dusk))) * shine;
     c += tail * vec3f(1.0, 0.03, 0.02) * brake * 0.25 * sh;
   }
   return GOut(vec4f(c, 1.0), vec4f(Nout, -mirror), amb_share(c));

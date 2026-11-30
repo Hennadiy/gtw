@@ -193,7 +193,7 @@ const ROCKET: [(&str, &str); 3] = [("ap", "autoland"), ("master_arm", "engines")
 /// Settings › Controls › On foot; the pad's flying layout is unchanged.
 pub const FOOT_LAYOUT: &[(&str, Chord)] = {
     use PadBtn::*;
-    &[("sprint", b(RB)), ("jump", b(A)), ("interact", b(Y)), ("first_person", b(R3))]
+    &[("sprint", b(RB)), ("jump", b(A)), ("interact", b(Y)), ("first_person", b(R3)), ("fire", b(RT)), ("aim", b(LT)), ("weapon_next", b(X)), ("reload", b(B))]
 };
 
 /// What the pad does on foot, as the controls list shows it: (input, does).

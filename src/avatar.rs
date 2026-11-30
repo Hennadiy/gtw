@@ -171,6 +171,26 @@ pub struct Motion {
     pub car: Option<crate::character::CarBailout>,
     /// Seconds, for breathing, wind buffeting and idle sway.
     pub time: f64,
+    /// A weapon in hand: the arms hold it and the chest turns into it (see
+    /// [`weapon_mount`]). Only on foot, not while falling or rolling.
+    pub aim: Option<Aim>,
+}
+
+/// Which weapon the avatar holds, which way it points and how far it is
+/// brought up.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Aim {
+    pub weapon: Held,
+    /// Up (+) or down (-) from level (rad).
+    pub pitch: f32,
+    /// 0 carried low and ready .. 1 shouldered and aimed.
+    pub raise: f32,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Held {
+    Rifle,
+    Launcher,
 }
 
 /// A rigid pose: one local transform per part, relative to the body's feet
@@ -1174,7 +1194,95 @@ pub fn pose(m: &Motion) -> RigPose {
             rig.translated(0.0, lift, 0.0);
         }
     }
+    if let Some(aim) = m.aim.filter(|_| fall + chute < 0.01) {
+        hold(&mut rig, &aim);
+    }
     rig
+}
+
+/// How far short of the grip the wrist stops: the hand closes round it.
+const HAND_REACH: f32 = 0.07;
+
+/// How the weapon is held: the point it pivots on in the chest's own frame
+/// (before the chest turns into it), its orientation in the body's frame
+/// (so it points exactly where the aim does, however the chest leans or
+/// sways), the offset from that pivot to the weapon's origin, how far the
+/// chest turns (rad; negative brings the left shoulder forward, the stance
+/// of a right-handed shooter), and where the right and left hands hold it
+/// (in the weapon's frame).
+fn aim_layout(aim: &Aim) -> (Vec3, Mat4, Mat4, f32, Vec3, Vec3) {
+    use crate::arms;
+    let r = aim.raise.clamp(0.0, 1.0);
+    let p = aim.pitch.clamp(-1.1, 1.0);
+    match aim.weapon {
+        Held::Rifle => {
+            // Shouldered: the butt in the shoulder pocket and the sight at the
+            // eye; carried: low across the body, the muzzle down and ahead.
+            let butt = Vec3::new(-0.09, 0.43, 0.09).lerp(Vec3::new(-0.13, 0.19, 0.12), 1.0 - r);
+            let pitch = mix(-0.6, p, r);
+            let yaw = mix(0.35, 0.0, r);
+            (butt, ry(yaw) * rx(-pitch), at(0.0, 0.0, -arms::RIFLE_BUTT), mix(-0.2, -0.5, r), arms::RIFLE_GRIP, arms::RIFLE_FORE)
+        }
+        Held::Launcher => {
+            // Always on the right shoulder; carried, it points a little down.
+            let pitch = mix(-0.22, p, r);
+            (Vec3::new(-0.15, 0.47, -0.02), rx(-pitch), Mat4::IDENTITY, mix(-0.15, -0.3, r), arms::LAUNCHER_GRIP, arms::LAUNCHER_FORE)
+        }
+    }
+}
+
+/// The weapon's frame in the body's (x left, y up, z forward, feet at the
+/// origin), from the chest before it turned into the weapon.
+fn mount_from(chest0: Mat4, aim: &Aim) -> Mat4 {
+    let (pivot, rot, tail, _, _, _) = aim_layout(aim);
+    Mat4::from_translation(chest0.transform_point3(pivot)) * rot * tail
+}
+
+/// The weapon's frame in the body's (x left, y up, z forward, feet at the
+/// origin), for drawing it and finding its muzzle.
+pub fn weapon_mount(rig: &RigPose, aim: &Aim) -> Mat4 {
+    let (_, _, _, tw, _, _) = aim_layout(aim);
+    mount_from(rig.parts[TORSO] * ry(-tw), aim)
+}
+
+/// Turn the chest into the weapon and put both hands on it.
+fn hold(rig: &mut RigPose, aim: &Aim) {
+    let (_, _, _, tw, right, left) = aim_layout(aim);
+    let chest0 = rig.parts[TORSO];
+    let chest = chest0 * ry(tw);
+    rig.parts[TORSO] = chest;
+    let weapon = mount_from(chest0, aim);
+    let to_chest = chest.inverse();
+    for (side, (ua, fa, ha), grip) in [(-1.0f32, (UARM_R, FARM_R, HAND_R), right), (1.0, (UARM_L, FARM_L, HAND_L), left)] {
+        let target = to_chest.transform_point3(weapon.transform_point3(grip));
+        let shoulder = Vec3::new(side * SHOULDER_X, SHOULDER_DY, 0.0);
+        let d = target - shoulder;
+        let len = d.length().max(1e-4);
+        let d = d * ((len - HAND_REACH).max(0.05) / len);
+        let (out, swing, elbow) = arm_to(d, side);
+        rig.parts[ua] = chest * at(shoulder.x, shoulder.y, shoulder.z) * rz(side * out) * rx(swing);
+        rig.parts[fa] = rig.parts[ua] * at(0.0, -UPPER_ARM, 0.0) * rx(elbow);
+        rig.parts[ha] = rig.parts[fa] * at(0.0, -FOREARM, 0.0) * rx(-0.08);
+    }
+}
+
+/// Analytic two-bone IK for an arm: the shoulder's spread (`out`) and swing
+/// and the elbow's bend that bring the wrist to `d` (from the shoulder, in
+/// the chest's frame), in the angles `build` uses. The elbow bends forwards
+/// and hangs below the line from shoulder to hand, as a real elbow does.
+fn arm_to(d: Vec3, side: f32) -> (f32, f32, f32) {
+    let raw = d.length().max(1e-4);
+    let l = raw.clamp(0.06, (UPPER_ARM + FOREARM) * 0.999);
+    let d = d * (l / raw);
+    let cos_inner = ((UPPER_ARM * UPPER_ARM + FOREARM * FOREARM - l * l) / (2.0 * UPPER_ARM * FOREARM)).clamp(-1.0, 1.0);
+    let elbow = -(PI - cos_inner.acos());
+    // The wrist in the upper arm's frame (the arm hangs along -y).
+    let (ey, ez) = (-(UPPER_ARM + FOREARM * elbow.cos()), -FOREARM * elbow.sin());
+    // Spread about z, then swing about x, takes (0, ey, ez) to d.
+    let r = d.x.hypot(d.y);
+    let o = d.x.atan2(-d.y);
+    let swing = d.z.atan2(-r) - ez.atan2(ey);
+    (o * side, swing, elbow)
 }
 
 fn build(a: &Angles) -> RigPose {
@@ -1664,6 +1772,39 @@ mod tests {
     /// Where a point of a part is, in the body frame.
     fn point(rig: &RigPose, part: usize, p: Vec3) -> Vec3 {
         rig.parts[part].transform_point3(p)
+    }
+
+    #[test]
+    fn both_hands_hold_the_weapon_and_it_points_where_aimed() {
+        use crate::arms;
+        for (weapon, grips) in [(Held::Rifle, [arms::RIFLE_GRIP, arms::RIFLE_FORE]), (Held::Launcher, [arms::LAUNCHER_GRIP, arms::LAUNCHER_FORE])] {
+            for pitch in [-0.6f32, 0.0, 0.5] {
+                for speed in [0.0, 1.6, 4.5] {
+                    let aim = Aim { weapon, pitch, raise: 1.0 };
+                    let m = Motion { speed, forward: speed, phase: 0.7, aim: Some(aim), ..standing() };
+                    let rig = pose(&m);
+                    assert!(rig.is_finite());
+                    let w = weapon_mount(&rig, &aim);
+                    // The wrist stops a hand short of each grip.
+                    for (hand, grip) in [(HAND_R, grips[0]), (HAND_L, grips[1])] {
+                        let wrist = point(&rig, hand, Vec3::ZERO);
+                        let d = (wrist - w.transform_point3(grip)).length();
+                        assert!(d < HAND_REACH + 0.05, "{weapon:?} pitch {pitch} speed {speed}: hand {} is {d:.3} m from its grip", NAMES[hand]);
+                    }
+                    // Shouldered, the bore points where the aim does.
+                    let bore = w.transform_vector3(Vec3::Z).normalize();
+                    assert!((bore.y.asin() - pitch).abs() < 0.02, "{weapon:?}: points at {} for {pitch}", bore.y.asin());
+                    assert!(bore.x.abs() < 0.02, "{weapon:?} straight ahead: {bore:?}");
+                }
+            }
+        }
+        // Shouldered, the rifle's sight is at the eye; the launcher rests on the shoulder.
+        let rig = pose(&Motion { aim: Some(Aim { weapon: Held::Rifle, pitch: 0.0, raise: 1.0 }), ..standing() });
+        let sight = weapon_mount(&rig, &Aim { weapon: Held::Rifle, pitch: 0.0, raise: 1.0 }).transform_point3(Vec3::new(0.0, 0.098, 0.0));
+        let eye = crate::character::EYE as f32;
+        assert!((sight.y - eye).abs() < 0.12, "the sight at {:.2} m, the eye at {eye}", sight.y);
+        // Without a weapon the arms are left to the gait.
+        assert_eq!(pose(&standing()).parts[HAND_R], pose(&Motion { aim: None, ..standing() }).parts[HAND_R]);
     }
 
     #[test]

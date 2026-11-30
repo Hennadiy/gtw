@@ -826,10 +826,11 @@ pub fn specialise(src: &str, kind: u32) -> String {
     src.replacen("const KIND: u32 = 99u;", &format!("const KIND: u32 = {kind}u;"), 1).replacen("const INSTR: u32 = 1u;", "const INSTR: u32 = 0u;", 1)
 }
 
-/// Instanced meshes that stand on the street (traffic, the player's cars and
-/// the avatar): drawn in view after the road ribbons, not before the terrain.
+/// Instanced meshes that stand on the street (traffic, the player's cars,
+/// the avatar and what it carries): drawn in view after the road ribbons, not
+/// before the terrain.
 fn on_street(mesh: u32) -> bool {
-    mesh < crate::cars::N_MODELS as u32 || (crate::avatar::BASE..crate::bailout::MESH_BASE + crate::bailout::MESHES as u32).contains(&mesh)
+    mesh < crate::cars::N_MODELS as u32 || (crate::avatar::BASE..crate::arms::MESH_BASE + crate::arms::MESHES as u32).contains(&mesh)
 }
 
 /// A geometry pipeline (see the modes in `Renderer::new`).

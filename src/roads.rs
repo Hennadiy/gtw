@@ -1386,7 +1386,7 @@ pub fn park_cars(cx: &Ctx, net: &RoadNet, hoods: &Hoods, built: &[u8]) -> Vec<Pa
                 if h < fill && clear && !crossing && out.len() < 400 {
                     let model = car_model(hash(seed, j * 4 + 1), false).min(5);
                     let facing = if (*side > 0.0) == net.left && !p.oneway { -t } else { t };
-                    out.push(Parked { pos: pos - up0 * 0.02, fwd: facing, up: up0, model, col: paint(hash(seed, j * 4 + 2)), shift: Vec3::ZERO, bump: Vec3::ZERO });
+                    out.push(Parked { pos: pos - up0 * 0.02, fwd: facing, up: up0, model, col: paint(hash(seed, j * 4 + 2)), shift: Vec3::ZERO, bump: Vec3::ZERO, wear: 0.0 });
                 }
                 s += 10.0 + hash(seed, j * 4 + 3) * 8.0;
             }

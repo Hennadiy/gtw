@@ -2,9 +2,10 @@
 //! player was and what they were doing (on foot, in a car, or in an aircraft),
 //! so a relaunch can pick up in the same mode and place.
 //!
-//! It is a resume snapshot, not a simulation save: traffic positions, debris
-//! and weather particles are not stored. The clock, the day and the snow
-//! setting are, and live weather is fetched afresh.
+//! It is a resume snapshot, not a simulation save: traffic positions, debris,
+//! wrecks, rockets in flight and weather particles are not stored. The clock,
+//! the day and the snow setting are, and live weather is fetched afresh. The
+//! player's weapons, ammunition and wanted level are (schema version 2).
 //!
 //! The file lives in `<config dir>/gtw/save.json` and is written through a
 //! temporary file and a rename, so a crash mid-write cannot leave a half
@@ -17,8 +18,11 @@ use glam::DVec3;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// The only schema version this build understands.
-pub const VERSION: u32 = 1;
+/// The schema version this build writes. Version 1 files (before the ground
+/// weapons) still load: they simply carry no `arms` record.
+pub const VERSION: u32 = 2;
+/// The oldest version this build reads.
+pub const OLDEST: u32 = 1;
 
 /// What the player was doing when the snapshot was taken.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +48,20 @@ pub struct SaveState {
     pub last_car: Option<SavedCar>,
     #[serde(default)]
     pub clock: SavedClock,
+    /// The weapons and the wanted level (version 2).
+    #[serde(default)]
+    pub arms: Option<SavedArms>,
+}
+
+/// What the player carries: the weapon in hand, each weapon's loaded and
+/// spare rounds (unarmed, rifle, rocket launcher), and the wanted level.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedArms {
+    pub current: String,
+    pub mag: [u32; 3],
+    pub reserve: [u32; 3],
+    #[serde(default)]
+    pub wanted: f32,
 }
 
 /// The body on foot: where it stands, which way it faces, its health and look.
@@ -141,12 +159,13 @@ impl SaveState {
             plane: None,
             last_car: None,
             clock,
+            arms: None,
         }
     }
 
     /// Whether the mode's required record is present and every number sane.
     pub fn sane(&self) -> bool {
-        if self.version != VERSION {
+        if !(OLDEST..=VERSION).contains(&self.version) {
             return false;
         }
         let has = match self.mode {
@@ -160,6 +179,7 @@ impl SaveState {
             && self.last_car.as_ref().is_none_or(valid_car)
             && self.clock.utc.is_finite()
             && self.clock.doy.is_finite()
+            && self.arms.as_ref().is_none_or(valid_arms)
     }
 
     /// Load the default save, if there is one.
@@ -180,7 +200,7 @@ impl SaveState {
             return Err(LoadError::Corrupt);
         }
         let state: SaveState = serde_json::from_slice(&data).map_err(|_| LoadError::Corrupt)?;
-        if state.version != VERSION {
+        if state.version > VERSION {
             return Err(LoadError::Unsupported(state.version));
         }
         if !state.sane() {
@@ -218,6 +238,10 @@ fn valid_car(c: &SavedCar) -> bool {
         && (0.0..=crate::vehicle::MAX_HEALTH).contains(&c.health)
         && (0.0..=1.0).contains(&c.damage)
         && c.colour.iter().all(|k| k.is_finite())
+}
+
+fn valid_arms(a: &SavedArms) -> bool {
+    crate::arms::Weapon::parse(&a.current).is_some() && a.wanted.is_finite() && (0.0..=5.0).contains(&a.wanted)
 }
 
 fn valid_plane(p: &SavedPlane) -> bool {
@@ -309,6 +333,7 @@ mod tests {
             plane: None,
             last_car: Some(SavedCar { model: 7, colour: [0.7, 0.1, 0.2], pos: (origin() + DVec3::new(1.0, 2.0, 3.0)).to_array(), yaw: -0.3, speed: 0.0, health: 100.0, damage: 0.0 }),
             clock: clock(),
+            arms: Some(SavedArms { current: "bazooka".into(), mag: [0, 17, 1], reserve: [0, 120, 4], wanted: 2.5 }),
         }
     }
 
@@ -321,6 +346,7 @@ mod tests {
             plane: Some(SavedPlane { spec: "c172".into(), pos: (origin() + DVec3::new(20.0, 30.0, 40.0)).to_array(), rot: [0.0, 0.0, 0.0, 1.0], vel: [1.0, 2.0, 3.0], gear: 1.0, flaps: 0.25, throttle: 0.6, fuel: 0.75 }),
             last_car: None,
             clock: clock(),
+            arms: None,
         }
     }
 
@@ -380,6 +406,36 @@ mod tests {
         assert_eq!((p.spec.as_str(), p.gear, p.flaps, p.throttle, p.fuel), ("c172", 1.0, 0.25, 0.6, 0.75));
         let f = foot_state();
         assert_eq!(f.foot.as_ref().unwrap().style, 2);
+    }
+
+    #[test]
+    fn weapons_and_wanted_round_trip_and_old_saves_still_load() {
+        let base = temp_path("arms");
+        std::fs::create_dir_all(&base).unwrap();
+        let p = base.join("arms.json");
+        car_state().save_to(&p).unwrap();
+        let back = SaveState::load_from(&p).unwrap();
+        let a = back.arms.as_ref().expect("the arms record");
+        assert_eq!((a.current.as_str(), a.mag, a.reserve, a.wanted), ("bazooka", [0, 17, 1], [0, 120, 4], 2.5));
+        // A version 1 file (before the weapons) has no arms and still loads.
+        let mut v1 = foot_state();
+        v1.version = 1;
+        let text = serde_json::to_string(&v1).unwrap().replace(",\"arms\":null", "");
+        assert!(!text.contains("arms"));
+        std::fs::write(base.join("v1.json"), text).unwrap();
+        let old = SaveState::load_from(&base.join("v1.json")).unwrap();
+        assert_eq!(old.version, 1);
+        assert!(old.arms.is_none());
+        // A weapon this build does not know, or a wanted level out of range, is corrupt.
+        let mut bad = car_state();
+        bad.arms.as_mut().unwrap().current = "flamethrower".into();
+        bad.save_to(&base.join("bad.json")).unwrap();
+        assert_eq!(SaveState::load_from(&base.join("bad.json")), Err(LoadError::Corrupt));
+        let mut bad = car_state();
+        bad.arms.as_mut().unwrap().wanted = f32::NAN;
+        bad.save_to(&base.join("nan.json")).unwrap();
+        assert_eq!(SaveState::load_from(&base.join("nan.json")), Err(LoadError::Corrupt));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

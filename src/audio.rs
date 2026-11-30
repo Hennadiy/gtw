@@ -156,6 +156,17 @@ pub enum Event {
     Crash(f32),
     /// a parachute catching the air (strength)
     Chute(f32),
+    /// a rifle shot: distance gain, stereo pan, and how close it is (1 at
+    /// the shooter, 0 far off: a close shot cracks, a far one thumps)
+    Gunshot { gain: f32, pan: f32, near: f32 },
+    /// a rocket leaving its launcher (gain, pan)
+    RocketLaunch { gain: f32, pan: f32 },
+    /// a bullet striking something: metal rings, the rest thuds and spits grit
+    BulletHit { metal: bool, gain: f32, pan: f32 },
+    /// a magazine or a rocket going in (gain)
+    Reload(f32),
+    /// the trigger pulled on an empty weapon (gain)
+    DryFire(f32),
 }
 
 /// The kind of pedestrian voice.
@@ -1944,6 +1955,64 @@ impl Synth {
                     self.push(v);
                 }
             }
+            Event::Gunshot { gain, pan, near } => {
+                let g = gain.clamp(0.0, 1.5);
+                if g <= 0.001 {
+                    return;
+                }
+                let n = near.clamp(0.0, 1.0);
+                // The crack: a hard, bright transient with a short ring of the
+                // action; far away only the low thump and its echo arrive.
+                let crack = Voice::new(0.32, pan, Bus::Mid)
+                    .strike(1.1 * g * (0.3 + 0.7 * n))
+                    .noise(5200.0 * (0.35 + 0.65 * n), 900.0, 0.7, 1.5 * g * (0.4 + 0.6 * n), 0.03 + 0.05 * (1.0 - n))
+                    .tone(120.0, 48.0, 0.75 * g, 0.05)
+                    .res([r.range(1500.0, 1900.0), r.range(3300.0, 4100.0)], [6.0, 7.0], [0.10 * n, 0.06 * n]);
+                // The tail: the report rolling back off the street.
+                let tail = Voice::new(0.9, -pan * 0.5, Bus::Mid).delay(r.range(0.04, 0.09)).noise(900.0, 260.0, 0.5, 0.35 * g, 0.28).tone(70.0, 40.0, 0.18 * g, 0.2);
+                for v in [crack, tail] {
+                    self.push(v);
+                }
+            }
+            Event::RocketLaunch { gain, pan } => {
+                let g = gain.clamp(0.0, 1.5);
+                if g <= 0.001 {
+                    return;
+                }
+                // The kick out of the tube, then the motor's tearing hiss going away.
+                let pop = Voice::new(0.4, pan, Bus::Mid).strike(1.2 * g).tone(85.0, 38.0, 1.1 * g, 0.09).noise(2200.0, 500.0, 0.6, 1.6 * g, 0.06);
+                let motor = Voice::new(1.5, pan, Bus::Mid).delay(0.03).noise(3600.0, 900.0, 0.8, 1.0 * g, 0.55).pulses(150.0, 60.0, true, 0.3 * g);
+                for v in [pop, motor] {
+                    self.push(v);
+                }
+            }
+            Event::BulletHit { metal, gain, pan } => {
+                let g = gain.clamp(0.0, 1.2);
+                if g <= 0.001 {
+                    return;
+                }
+                let v = if metal {
+                    // A sharp tick and a short ring of sheet metal.
+                    Voice::new(0.3, pan, Bus::Mid).strike(0.6 * g).res([r.range(1800.0, 2600.0), r.range(4200.0, 5600.0)], [18.0, 22.0], [0.22 * g, 0.12 * g]).noise(6000.0, 3000.0, 1.0, 0.35 * g, 0.02)
+                } else {
+                    // A dull smack with a spit of grit.
+                    Voice::new(0.2, pan, Bus::Mid).tone(r.range(160.0, 240.0), 90.0, 0.30 * g, 0.03).noise(3800.0, 1500.0, 0.8, 0.40 * g, 0.04)
+                };
+                self.push(v);
+            }
+            Event::Reload(s) => {
+                let s = s.clamp(0.1, 1.5);
+                // Out, in, and the bolt or the latch going home.
+                for (k, f, a) in [(0.0, 900.0, 0.5), (0.45, 1200.0, 0.7), (0.9, 700.0, 0.9)] {
+                    let v = Voice::new(0.12, 0.15, Bus::Mid).delay(k).strike(0.35 * s * a).res([f, f * 2.3], [12.0, 14.0], [0.09 * s * a, 0.05 * s * a]).noise(4500.0, 2500.0, 1.0, 0.15 * s * a, 0.015);
+                    self.push(v);
+                }
+            }
+            Event::DryFire(s) => {
+                let s = s.clamp(0.1, 1.5);
+                let v = Voice::new(0.08, 0.1, Bus::Mid).strike(0.25 * s).res([2100.0, 4800.0], [14.0, 16.0], [0.07 * s, 0.04 * s]);
+                self.push(v);
+            }
             Event::Chute(s) => {
                 let s = s.clamp(0.2, 2.0);
                 // The canopy snatching open: a cloth crack, a hard low thump
@@ -2275,7 +2344,7 @@ mod tests {
         p.warn = Warn { stall: 1.0, pull_up: true, overspeed: 1.0, gear: true, ..Default::default() };
         for cabin in [0.0, 1.0] {
             p.cabin = cabin;
-            let ev = [Event::Boom(2.0), Event::Snap(2.0), Event::Bump(3.0), Event::Touch(8.0), Event::Clunk(1.0), Event::Crunch(2.0), Event::Splash(2.0), Event::Thunder { delay: 0.0, near: 100.0, far: 4000.0, power: 2.0, pan: 1.0 }, Event::Footstep { surface: Surface::Asphalt, gain: 1.0, pan: -0.5 }, Event::Scrape(2.0), Event::Horn(2.0), Event::Crash(2.0), Event::Chute(2.0)];
+            let ev = [Event::Boom(2.0), Event::Snap(2.0), Event::Bump(3.0), Event::Touch(8.0), Event::Clunk(1.0), Event::Crunch(2.0), Event::Splash(2.0), Event::Thunder { delay: 0.0, near: 100.0, far: 4000.0, power: 2.0, pan: 1.0 }, Event::Footstep { surface: Surface::Asphalt, gain: 1.0, pan: -0.5 }, Event::Scrape(2.0), Event::Horn(2.0), Event::Crash(2.0), Event::Chute(2.0), Event::Gunshot { gain: 1.5, pan: 0.2, near: 1.0 }, Event::RocketLaunch { gain: 1.5, pan: -0.2 }, Event::BulletHit { metal: true, gain: 1.2, pan: 0.0 }, Event::BulletHit { metal: false, gain: 1.2, pan: 0.0 }, Event::Reload(1.5), Event::DryFire(1.5)];
             let x = render(p, &ev, 1.5);
             assert!(x.iter().all(|s| s[0].is_finite() && s[1].is_finite() && s[0].abs() <= 1.0 && s[1].abs() <= 1.0));
         }

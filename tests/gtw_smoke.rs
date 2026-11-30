@@ -63,6 +63,7 @@ fn help_lists_the_ground_flags() {
     assert!(text.contains("--bailout SECONDS"), "usage names --bailout: {text}");
     assert!(text.contains("--car-bailout SECONDS"), "usage names --car-bailout: {text}");
     assert!(text.contains("--crowd-check"), "usage names --crowd-check: {text}");
+    assert!(text.contains("--firefight"), "usage names --firefight: {text}");
     assert!(text.contains("--flat"), "usage names --flat: {text}");
     assert!(text.contains("--no-save"), "usage names --no-save: {text}");
     assert!(text.contains("gtw [--version]"), "usage names the GTW binary: {text}");
@@ -221,6 +222,44 @@ fn crowd_check_walks_crosses_and_reacts_headless() {
     assert!(ok, "--crowd-check failed: {text}");
     assert!(text.contains("crowd-check:") && text.contains("pedestrians"), "the crowd ran: {text}");
     assert!(text.contains("ms/tick"), "it reports the frame cost: {text}");
+    assert!(!text.to_lowercase().contains("panicked"), "no panic: {text}");
+}
+
+#[test]
+fn firefight_burns_a_car_and_fires_a_rocket_headless() {
+    let _gpu = gpu_lock();
+    // On foot on flat ground, offline: the script takes the rifle to the
+    // nearest car (a standing traffic car put down ahead if there is none),
+    // fires until it catches fire and goes up, then fires a rocket and
+    // checks the save carries the weapons. Traffic is solid only when it is
+    // drawn, so the graphics are low rather than very low (no cars).
+    let mut c = bin();
+    c.args([
+        "--headless",
+        "--flat",
+        "--start",
+        "foot",
+        "--firefight",
+        "--lat",
+        "-34.60",
+        "--lon",
+        "-58.45",
+        "--no-save",
+        "--mute",
+        "--offline",
+        "--weather",
+        "clear",
+        "--graphics",
+        "low",
+        "--render-scale",
+        "0.35",
+    ]);
+    let (ok, text) = run_with_limit(c, Duration::from_secs(180));
+    assert!(ok, "headless firefight run failed: {text}");
+    assert!(text.contains("car set alight after"), "rifle hits set the car alight: {text}");
+    assert!(text.contains("car exploded"), "the burning car goes up: {text}");
+    assert!(text.contains("rocket exploded"), "the rocket detonates: {text}");
+    assert!(text.contains("the save carries the weapons"), "the weapons are in the save: {text}");
     assert!(!text.to_lowercase().contains("panicked"), "no panic: {text}");
 }
 
