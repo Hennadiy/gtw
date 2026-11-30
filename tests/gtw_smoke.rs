@@ -62,6 +62,7 @@ fn help_lists_the_ground_flags() {
     assert!(text.contains("--start foot|car|plane"), "usage names --start: {text}");
     assert!(text.contains("--bailout SECONDS"), "usage names --bailout: {text}");
     assert!(text.contains("--car-bailout SECONDS"), "usage names --car-bailout: {text}");
+    assert!(text.contains("--crowd-check"), "usage names --crowd-check: {text}");
     assert!(text.contains("--flat"), "usage names --flat: {text}");
     assert!(text.contains("--no-save"), "usage names --no-save: {text}");
     assert!(text.contains("gtw [--version]"), "usage names the GTW binary: {text}");
@@ -206,6 +207,20 @@ fn bails_out_of_a_moving_car_headless() {
     assert!(ok, "headless car bailout run failed: {text}");
     assert!(text.contains("car bailout: left the car"), "it leaves the moving car: {text}");
     assert!(text.contains("car bailout: on foot, empty car still rolling"), "the roll puts it back on foot and the car carries on: {text}");
+    assert!(!text.to_lowercase().contains("panicked"), "no panic: {text}");
+}
+
+#[test]
+fn crowd_check_walks_crosses_and_reacts_headless() {
+    // A deterministic synthetic street: 100+ people walk it, cross at the
+    // painted zebra, are hit by a car and startle at gunfire. No window, no
+    // GPU and no network; it prints its measured tick time.
+    let mut c = bin();
+    c.arg("--crowd-check");
+    let (ok, text) = run_with_limit(c, Duration::from_secs(60));
+    assert!(ok, "--crowd-check failed: {text}");
+    assert!(text.contains("crowd-check:") && text.contains("pedestrians"), "the crowd ran: {text}");
+    assert!(text.contains("ms/tick"), "it reports the frame cost: {text}");
     assert!(!text.to_lowercase().contains("panicked"), "no panic: {text}");
 }
 
