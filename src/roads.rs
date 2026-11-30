@@ -55,6 +55,27 @@ impl Path {
         let l = (self.cum[i + 1] - self.cum[i]).max(1e-4);
         (a + (b - a) * ((s - self.cum[i]) / l), (b - a) / l)
     }
+
+    /// The surface height at a distance along the path (the same samples
+    /// `sample` interpolates its position from).
+    #[allow(dead_code)]
+    pub fn height(&self, s: f32) -> f32 {
+        let n = self.alt.len().min(self.cum.len());
+        if n == 0 {
+            return 0.0;
+        }
+        if n == 1 {
+            return self.alt[0];
+        }
+        let s = s.clamp(self.cum[0], self.cum[n - 1]);
+        let i = match self.cum[..n].binary_search_by(|c| c.total_cmp(&s)) {
+            Ok(i) => i,
+            Err(i) => i - 1,
+        }
+        .min(n - 2);
+        let l = (self.cum[i + 1] - self.cum[i]).max(1e-4);
+        self.alt[i] + (self.alt[i + 1] - self.alt[i]) * ((s - self.cum[i]) / l)
+    }
 }
 
 /// Sidewalk band width outside the carriageway (metres), as in `cfg`.
@@ -271,10 +292,27 @@ pub struct Link {
     pub end: u8,
 }
 
+/// A connection a pedestrian can walk, on a road's sidewalk (`walk` false) or
+/// on a footpath (`walk` true, an index into [`RoadNet::walks`]).
+#[derive(Copy, Clone, Debug)]
+pub struct PedLink {
+    pub path: u32,
+    pub walk: bool,
+    pub at: f32,
+    /// 0 start, 1 end, 2 somewhere along
+    pub end: u8,
+}
+
 #[derive(Default)]
 pub struct RoadNet {
     pub paths: Vec<Path>,
+    /// Footpaths and pedestrian ways with no carriageway. They are kept out of
+    /// `paths` so traffic never routes onto them, but share the same tile,
+    /// node keys and surface heights.
+    pub walks: Vec<Path>,
     pub nodes: HashMap<u64, Vec<Link>>,
+    /// The graph pedestrians walk: roads with a sidewalk, and footpaths.
+    pub ped_nodes: HashMap<u64, Vec<PedLink>>,
     /// traffic keeps left here
     pub left: bool,
     pub total_len: f32,
@@ -1210,6 +1248,32 @@ pub fn build(cx: &Ctx, vt: &VecTile, src: &crate::sources::Sources, mesh: &mut M
                     junctions: Vec::new(),
                     keep_clear: stops.iter().map(|(s, j)| (*s, j.half + 6.5)).collect(),
                 });
+            } else if line.class == RC_PATH && line.brunnel == 0 && len >= 2.0 {
+                // A footpath or pedestrian way: no carriageway, but people walk
+                // it. It lives apart from `net.paths` so traffic never uses it.
+                let half = cf.drive * 0.5;
+                let nodes = [node_key(cx.id, pts[0], ext), node_key(cx.id, pts[n - 1], ext)];
+                out.net.walks.push(Path {
+                    pts: (0..n).map(|i| cx.pos(pts[i], zs[i] + 0.14)).collect(),
+                    cum,
+                    len,
+                    class: line.class,
+                    oneway: false,
+                    lanes: 0,
+                    lane_w: 0.0,
+                    park_off: 0.0,
+                    speed: 0.0,
+                    hidden: false,
+                    drive_half: half,
+                    walk: false,
+                    bridge: false,
+                    local: pts.clone(),
+                    alt: (0..n).map(|i| zs[i] + 0.14).collect(),
+                    nodes,
+                    edge: edges,
+                    junctions: Vec::new(),
+                    keep_clear: Vec::new(),
+                });
             }
           }
         }
@@ -1225,6 +1289,30 @@ pub fn build(cx: &Ctx, vt: &VecTile, src: &crate::sources::Sources, mesh: &mut M
             if links.iter().any(|l| l.path != pi) {
                 links.push(Link { path: pi, at: s, end: 2 });
                 out.net.paths[pi as usize].junctions.push((s, key));
+            }
+        }
+    }
+    // The pedestrian graph: sidewalks of roads people can walk, plus footpaths.
+    for (i, p) in out.net.paths.iter().enumerate() {
+        if !p.walk {
+            continue;
+        }
+        out.net.ped_nodes.entry(p.nodes[0]).or_default().push(PedLink { path: i as u32, walk: false, at: 0.0, end: 0 });
+        out.net.ped_nodes.entry(p.nodes[1]).or_default().push(PedLink { path: i as u32, walk: false, at: p.len, end: 1 });
+    }
+    for (i, p) in out.net.walks.iter().enumerate() {
+        out.net.ped_nodes.entry(p.nodes[0]).or_default().push(PedLink { path: i as u32, walk: true, at: 0.0, end: 0 });
+        out.net.ped_nodes.entry(p.nodes[1]).or_default().push(PedLink { path: i as u32, walk: true, at: p.len, end: 1 });
+    }
+    // A footpath that meets the middle of a street (a cut-through) joins it there.
+    let mid_links: Vec<(u64, u32, f32)> = out.net.paths.iter().enumerate().flat_map(|(i, p)| p.junctions.iter().map(move |(s, k)| (*k, i as u32, *s))).collect();
+    for (key, pi, s) in mid_links {
+        if !out.net.paths[pi as usize].walk {
+            continue;
+        }
+        if let Some(links) = out.net.ped_nodes.get_mut(&key) {
+            if links.iter().any(|l| !l.walk && l.path != pi) {
+                links.push(PedLink { path: pi, walk: false, at: s, end: 2 });
             }
         }
     }
@@ -1592,5 +1680,27 @@ mod tests {
         assert_eq!(z[0], ground[0], "start pinned to the shared node");
         assert_eq!(z[4], ground[4], "end pinned to the shared node");
         assert!(z[2] < 15.0, "the interior still smooths the noise: {z:?}");
+    }
+
+    #[test]
+    fn a_footpath_is_walkable_but_never_a_traffic_lane() {
+        let id = crate::geo::TileId::new(14, 0, 0);
+        let (lat, lon) = id.lat_lon(0.5, 0.5);
+        let elev = std::sync::Arc::new(ElevTile { h: vec![0.0; 128 * 128], n: 128, pad: 0 });
+        let cx = Ctx { id, ext: 1024.0, unit_m: 1.0, center: crate::geo::lla_to_pos(lat, lon, 0.0), elev: Some(elev), atlas: Vec::new(), lat: lat.to_degrees(), lon: lon.to_degrees(), region: crate::buildings::region(lat.to_degrees(), lon.to_degrees()) };
+        let src = crate::sources::Sources::new(crate::fetch::Fetcher::new(std::path::PathBuf::new(), true), String::new());
+        let mut walk = line(vec![[300.0, 500.0], [500.0, 500.0]], RC_PATH);
+        walk.sub = 0;
+        let vt = tile(vec![walk]);
+        let mut mesh = Mesh::default();
+        let mut footprints = Vec::new();
+        let roads = build(&cx, &vt, &src, &mut mesh, &mut footprints, &vec![0; RASTER * RASTER]);
+        assert!(roads.net.paths.is_empty(), "no carriageway for a footpath");
+        assert_eq!(roads.net.walks.len(), 1, "the footpath is in the pedestrian graph");
+        assert_eq!(roads.net.walks[0].lanes, 0);
+        assert!(roads.net.walks[0].len > 190.0);
+        let links: usize = roads.net.ped_nodes.values().map(|v| v.len()).sum();
+        assert_eq!(links, 2, "both ends are nodes for pedestrians");
+        assert!(roads.net.walks[0].height(0.0).is_finite());
     }
 }

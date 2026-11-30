@@ -1212,7 +1212,13 @@ fn build(a: &Angles) -> RigPose {
 /// Append the avatar's part instances for a body standing at `root` (feet),
 /// facing `yaw` (bearing radians), seen from `cam`.
 pub fn instances(cam: DVec3, root: DVec3, yaw: f64, rig: &RigPose, style: u8, out: &mut Vec<(u32, Inst)>) {
-    if !root.is_finite() || !cam.is_finite() || !rig.is_finite() {
+    instances_scaled(cam, root, yaw, rig, style, 1.0, out);
+}
+
+/// The same, with the whole figure scaled about its feet: pedestrians vary in
+/// height and build without a mesh per person.
+pub fn instances_scaled(cam: DVec3, root: DVec3, yaw: f64, rig: &RigPose, style: u8, scale: f32, out: &mut Vec<(u32, Inst)>) {
+    if !root.is_finite() || !cam.is_finite() || !rig.is_finite() || !scale.is_finite() || scale <= 0.1 {
         return;
     }
     let up = root.normalize();
@@ -1226,7 +1232,7 @@ pub fn instances(cam: DVec3, root: DVec3, yaw: f64, rig: &RigPose, style: u8, ou
     let basis = Mat4::from_cols(right.as_vec3().extend(0.0), up.as_vec3().extend(0.0), forward.as_vec3().extend(0.0), (root - cam).as_vec3().extend(1.0));
     let pal = palette(style);
     for (i, local) in rig.parts.iter().enumerate() {
-        let m = basis * *local;
+        let m = basis * Mat4::from_scale(Vec3::splat(scale)) * *local;
         let t = tint(&pal, i);
         // `Inst.m` holds the matrix's rows (inst.wgsl dots each with (p, 1)).
         let c = m.to_cols_array_2d();

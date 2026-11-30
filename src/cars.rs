@@ -117,9 +117,9 @@ pub const M_SLAB: u32 = N_MODELS as u32 + 4;
 pub const M_REBAR: u32 = M_SLAB + crate::destruct::N_SLAB;
 pub const N_REBAR: u32 = 2;
 
-/// The player car meshes follow the avatar in the instanced-solid library:
-/// each model's body then its wheel, in model order.
-pub const PLAYER_BASE: u32 = crate::avatar::BASE + crate::avatar::PARTS as u32;
+/// The player car meshes follow the avatar and the pedestrians' far models in
+/// the instanced-solid library: each model's body then its wheel, in model order.
+pub const PLAYER_BASE: u32 = crate::pedestrians::MESH_BASE + crate::pedestrians::FAR_MESHES as u32;
 /// The far traffic models follow the player cars.
 pub const FAR_BASE: u32 = PLAYER_BASE + 2 * N_MODELS as u32;
 /// Beyond this a traffic or parked car is drawn with its far model.
@@ -291,6 +291,10 @@ fn onward(net: &RoadNet, links: &[Link], from: u32, seed: u32) -> Option<(u32, f
             continue;
         }
         let p = &net.paths[l.path as usize];
+        // Footpaths and other car-free ways are never a lane to drive on.
+        if p.lanes == 0 {
+            continue;
+        }
         let w = if p.class >= 6 { 0.2 } else { 1.0 };
         match l.end {
             0 => opts.push((l.path, 0.0, true, w)),
