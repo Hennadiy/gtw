@@ -6109,6 +6109,15 @@ impl Game {
             KeyCode::KeyF if !self.crashed => self.plane.set_flaps(1),
             KeyCode::KeyV if self.mode.ground() || self.mode == Mode::Fall => self.toggle_ground_view(),
             KeyCode::KeyV if !self.crashed => self.plane.set_flaps(-1),
+            // In flight E is the right rudder: it only climbs out once the
+            // aircraft has stopped on the ground. Bailing out in the air is F7
+            // or the gamepad's Y on its own, so a rudder kick never throws the
+            // pilot out.
+            KeyCode::KeyE if self.mode == Mode::Fly => {
+                if !self.crashed && exit_aircraft_allowed(self.plane.on_ground, self.plane.vel.length()) {
+                    self.exit_aircraft();
+                }
+            }
             KeyCode::KeyE if self.mode != Mode::Menu => self.interact(),
             KeyCode::KeyL if !self.crashed => self.plane.toggle_gear(),
             KeyCode::Slash if !self.crashed => self.plane.toggle_speedbrake(),
