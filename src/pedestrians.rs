@@ -480,17 +480,19 @@ pub fn pose(net: &RoadNet, p: &Ped, up: Vec3) -> Option<Pose> {
     let dir = if p.fwd { raw } else { -raw };
     let dir = dir.normalize_or_zero();
     let right = dir.cross(up).normalize_or_zero();
-    let (pos, facing) = if let Some(c) = p.cross {
+    let (pos, facing, off) = if let Some(c) = p.cross {
         let base = walk_offset(path);
         let t = c.t.clamp(0.0, 1.0);
         let k = t * t * (3.0 - 2.0 * t);
         let off = c.from as f32 * base + (c.to as f32 * base - c.from as f32 * base) * k;
         let across = right * (c.to - c.from) as f32;
-        (centre + right * off, across)
+        (centre + right * off, across, off)
     } else {
-        (centre + right * p.off, dir)
+        (centre + right * p.off, dir, p.off)
     };
-    let pos = pos + p.push;
+    // Stand on the ribbon's cross-slope: `off` is to the right of the way the
+    // walker faces, the path's own right only when walking it forward.
+    let pos = pos + up * path.lift_at(s, if p.fwd { off } else { -off }) + p.push;
     if !pos.is_finite() || !facing.is_finite() {
         return None;
     }
@@ -531,14 +533,14 @@ fn nearest_crossing(p: &Path, s: f32, reach: f32) -> Option<f32> {
 
 /// Is the zebra at `s` clear of moving traffic? Cars are approached from both
 /// sides, so the check is a radius around the crossing rather than a lane.
-fn crossing_clear(net: &RoadNet, path: &Path, s: f32, cars: &[Car], up: Vec3) -> bool {
+/// `car_poses[i]` is `cars::pose` of `cars[i]`, worked out once per step.
+fn crossing_clear(path: &Path, s: f32, cars: &[Car], car_poses: &[(Vec3, Vec3)]) -> bool {
     let (c, _) = path.sample(s);
     let reach = path.drive_half + 7.0;
-    for car in cars {
+    for (car, &(pos, _)) in cars.iter().zip(car_poses) {
         if car.v < 1.0 {
             continue;
         }
-        let (pos, _) = cars::pose(net, car, up);
         if (pos - c).length() < reach + cars::CAR_LEN[car.model as usize] * 0.5 {
             return false;
         }
@@ -619,6 +621,9 @@ pub fn step(net: &RoadNet, peds: &mut Vec<Ped>, dt: f32, up: Vec3, cars: &[Car],
         poses.push(pose(net, p, up).map(|q| q.pos));
     }
     let meta: Vec<(bool, u32, bool)> = peds.iter().map(|p| (p.state == State::Dead, p.seed, p.cross.is_some())).collect();
+    // The cars do not move during this step, so every walker shares one pose
+    // per car (worked out per walker, this was most of the crowd's frame time).
+    let car_poses: Vec<(Vec3, Vec3)> = cars.iter().map(|c| cars::pose(net, c, up)).collect();
     // Avoidance and movement. Neighbours are read from the previous pose: one
     // pass, no iteration order jitter.
     for (i, p) in peds.iter_mut().enumerate() {
@@ -682,11 +687,10 @@ pub fn step(net: &RoadNet, peds: &mut Vec<Ped>, dt: f32, up: Vec3, cars: &[Car],
         }
         // A speeding car close by: startle and run, rather than wait to be hit.
         if p.state == State::Walk || p.state == State::Run || p.state == State::Idle {
-            for car in cars {
+            for (car, &(cp, cd)) in cars.iter().zip(&car_poses) {
                 if car.v < 8.0 {
                     continue;
                 }
-                let (cp, cd) = cars::pose(net, car, up);
                 let d = (cp - me).length();
                 if d < 8.0 {
                     let toward = (me - cp).dot(cd);
@@ -875,7 +879,7 @@ pub fn step(net: &RoadNet, peds: &mut Vec<Ped>, dt: f32, up: Vec3, cars: &[Car],
         // A crossing waits at the kerb for a gap in the traffic.
         if p.cross.is_none() && p.cross_cd <= 0.0 && !p.walk && matches!(p.state, State::Walk | State::Run | State::Flee | State::Help) {
             if let Some(cs) = nearest_crossing(path, p.s, 0.9) {
-                if !crossing_clear(net, path, cs, cars, up) {
+                if !crossing_clear(path, cs, cars, &car_poses) {
                     speed = 0.0;
                     p.s = cs;
                 } else if hash(p.seed, tick) < 0.55 {
@@ -928,7 +932,7 @@ pub fn step(net: &RoadNet, peds: &mut Vec<Ped>, dt: f32, up: Vec3, cars: &[Car],
             if p.cross.is_none() && matches!(p.state, State::Walk | State::Run | State::Flee | State::Help) {
                 if let Some(cs) = nearest_crossing(path, p.s, 0.8) {
                     if (before < cs && p.s >= cs) || (before > cs && p.s <= cs) {
-                        if crossing_clear(net, path, cs, cars, up) && hash(p.seed, tick ^ 5) < 0.6 {
+                        if crossing_clear(path, cs, cars, &car_poses) && hash(p.seed, tick ^ 5) < 0.6 {
                             p.s = cs;
                             p.speed = 0.0;
                             p.cross = Some(Crossing { from: p.side, to: -p.side, t: 0.0, dur: (2.0 * path.drive_half / 1.25).max(1.2) });
@@ -1023,11 +1027,10 @@ pub fn step(net: &RoadNet, peds: &mut Vec<Ped>, dt: f32, up: Vec3, cars: &[Car],
             }
         }
         // Moving traffic: a real hit knocks down, hurts and can kill.
-        for car in cars {
+        for (car, &(cp, cd)) in cars.iter().zip(&car_poses) {
             if car.v < 1.0 {
                 continue;
             }
-            let (cp, cd) = cars::pose(net, car, up);
             let cp = cp + car.shift;
             let d = (cp - me).length();
             if d > 8.0 {
@@ -1287,6 +1290,24 @@ pub enum Lod {
     Hidden,
 }
 
+/// 0 below `a`, 1 above `b`, smooth between.
+pub fn fade(a: f64, b: f64, x: f64) -> f32 {
+    let t = ((x - a) / (b - a).max(1e-6)).clamp(0.0, 1.0);
+    (t * t * (3.0 - 2.0 * t)) as f32
+}
+
+/// The instance code (`Inst::ext[0]`) that draws a crowd figure's pixels
+/// whose screen-door value lies in [lo, hi): 0 draws them all. See inst.wgsl.
+pub fn screen_door(lo: f32, hi: f32) -> f32 {
+    let (lo, hi) = (lo.clamp(0.0, 1.0), hi.clamp(0.0, 1.0));
+    if lo <= 0.002 && hi >= 0.998 {
+        0.0
+    } else {
+        1.0 + (lo * 255.0).round() + hi * 0.998
+    }
+}
+
+#[allow(dead_code)]
 pub fn lod(d2: f64) -> Lod {
     if d2 <= FAR_LOD * FAR_LOD {
         Lod::Near
@@ -1361,6 +1382,7 @@ pub fn self_check() -> Result<(), String> {
         edge: [0, 0],
         junctions: Vec::new(),
         keep_clear: vec![(400.0, 8.5), (600.0, 8.5)],
+        lift: Vec::new(),
     });
     // A crossing footpath through the middle of the street.
     paths.push(Path {
@@ -1383,6 +1405,7 @@ pub fn self_check() -> Result<(), String> {
         edge: [0, 0],
         junctions: Vec::new(),
         keep_clear: Vec::new(),
+        lift: Vec::new(),
     });
     let net = RoadNet { paths, ..Default::default() };
     let mut peds = spawn(&net, 7);
@@ -1469,6 +1492,7 @@ mod tests {
             edge: [0, 0],
             junctions: Vec::new(),
             keep_clear: Vec::new(),
+            lift: Vec::new(),
         }
     }
 

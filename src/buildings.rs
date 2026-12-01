@@ -2149,6 +2149,156 @@ fn by_cell(m: &mut Mesh, fps: &mut [Footprint], groups: &[u8], bld_end: [usize; 
     (ends, bound)
 }
 
+/// Most fill houses one tile gets.
+const FILL_MAX: usize = 1500;
+/// A fill house keeps this far from any mapped building (m): it only goes
+/// where the map has none.
+const FILL_CLEAR: f32 = 16.0;
+/// WorldCover's built-up class.
+const WC_BUILT: u8 = 50;
+/// A fill house is not put where the aerial photo is greener than this on
+/// average (a garden, a field, a wood): something would show from the air.
+const FILL_GREEN: f32 = 0.45;
+
+/// Houses where the map has none. OSM is patchy: whole villages and the newer
+/// parts of towns have their streets mapped but hardly a building, and a
+/// street with nothing along it reads as a hole in the world. Where the land
+/// is built up (OSM residential land use, or WorldCover's built-up class) and
+/// no mapped building stands near, small houses line the residential
+/// streets, set back from the kerb and facing the road. They are made by the
+/// same `building` as the mapped ones, so they take on the town's look; a
+/// mapped building always wins, so a well-mapped town is left as it is.
+/// `landuse` is the tile's 64 x 64 land use grid, `cover` its WorldCover grid.
+fn fill_houses(cx: &Ctx, vt: &VecTile, landuse: &[u8], cover: Option<&[u8]>) -> Vec<crate::sources::BuildingPoly> {
+    use crate::sources::{RC_MINOR, RC_SERVICE, RC_TERTIARY};
+    let ext = cx.ext;
+    let um = cx.unit_m;
+    let k = RASTER as f32 / ext;
+    let px_m = ext * um / RASTER as f32;
+    let urban = vt.buildings.len() > 150;
+    // Every mapped building, the ones in the tile's buffer included.
+    let mut mapped = vec![0u8; RASTER * RASTER];
+    for b in &vt.buildings {
+        raster(&mut mapped, RASTER, ext, &b.rings[..1], 1);
+    }
+    // Every way's ribbon (railways, paths and tracks too) with a metre to
+    // spare, and the water: no house stands on any of them.
+    let ways = crate::roads::way_points(vt, um);
+    let mut blocked = vec![0u8; RASTER * RASTER];
+    for (r, way) in vt.roads.iter().zip(&ways) {
+        let half = if r.class == crate::sources::RC_RAIL { 3.0 } else { crate::roads::ribbon_half_width(r, urban) };
+        crate::sources::thick_line(way, k, (half + 1.0) / px_m, RASTER, |i| blocked[i] = 1);
+    }
+    for (_, rings) in &vt.water {
+        raster(&mut blocked, RASTER, ext, rings, 1);
+    }
+    let mut placed = vec![0u8; RASTER * RASTER];
+    let pixel = |p: [f32; 2]| -> Option<usize> {
+        let (x, y) = ((p[0] * k).floor() as i64, (p[1] * k).floor() as i64);
+        (x >= 0 && y >= 0 && x < RASTER as i64 && y < RASTER as i64).then(|| y as usize * RASTER + x as usize)
+    };
+    let near = |buf: &[u8], p: [f32; 2], r_m: f32| -> bool {
+        let r = (r_m / px_m).ceil() as i64;
+        let (x0, y0) = ((p[0] * k) as i64, (p[1] * k) as i64);
+        ((y0 - r)..=(y0 + r)).any(|y| ((x0 - r)..=(x0 + r)).any(|x| x >= 0 && y >= 0 && x < RASTER as i64 && y < RASTER as i64 && buf[y as usize * RASTER + x as usize] != 0))
+    };
+    let land_use = |p: [f32; 2]| landuse[((p[1] / ext * 64.0) as usize).min(63) * 64 + ((p[0] / ext * 64.0) as usize).min(63)];
+    let n = crate::landcover::SIZE;
+    let cover = cover.filter(|c| c.len() == n * n);
+    let cover_built = |p: [f32; 2]| cover.is_some_and(|c| c[((p[1] / ext * n as f32) as usize).min(n - 1) * n + ((p[0] / ext * n as f32) as usize).min(n - 1)] == WC_BUILT);
+    // How green the aerial photo is under a point (0 bare or built, 1 lush).
+    let has_photo = cx.atlas.len() == ATLAS * ATLAS * 4;
+    let photo_green = |p: [f32; 2]| -> f32 {
+        if !has_photo {
+            return 0.0;
+        }
+        let (x, y) = (((p[0] / ext * ATLAS as f32) as usize).min(ATLAS - 1), ((p[1] / ext * ATLAS as f32) as usize).min(ATLAS - 1));
+        let px = &cx.atlas[(y * ATLAS + x) * 4..];
+        greenness([px[0], px[1], px[2]])
+    };
+    // Is a house plausible on this footprint? (corners, wall middles, centre)
+    // Built-up by WorldCover's 10 m grid under part of it (OSM's residential
+    // land use is only the fallback where there is no cover data: its
+    // polygons take in whole gardens and fields), never commercial,
+    // industrial or open land, and not a green patch on the aerial photo.
+    let plausible = |pts: &[[f32; 2]]| -> bool {
+        let centre = pts[pts.len() - 1];
+        let lu = land_use(centre);
+        if lu == LU_COMMERCIAL || lu == LU_INDUSTRIAL || lu == LU_OPEN {
+            return false;
+        }
+        let built = if cover.is_some() { pts.iter().filter(|p| cover_built(**p)).count() >= 3 } else { lu == LU_RESIDENTIAL };
+        built && pts.iter().map(|p| photo_green(*p)).sum::<f32>() / (pts.len() as f32) < FILL_GREEN
+    };
+    // The winding the map gives its outer rings (MVT's is positive).
+    let sign = if vt.buildings.iter().map(|b| crate::mvt::signed_area(&b.rings[0]).signum()).sum::<f32>() < 0.0 { -1.0 } else { 1.0 };
+    let mut out = Vec::new();
+    for (ri, (r, way)) in vt.roads.iter().zip(&ways).enumerate() {
+        let residential = r.class == RC_TERTIARY || r.class == RC_MINOR || (r.class == RC_SERVICE && r.sub == 0);
+        if r.brunnel != 0 || !residential {
+            continue;
+        }
+        let half = crate::roads::ribbon_half_width(r, urban);
+        for (pi, piece) in crate::roads::clip(way, ext).iter().enumerate() {
+            let seed = (ri as u32).wrapping_mul(2_654_435_761) ^ (pi as u32).wrapping_mul(40_503) ^ cx.id.x.wrapping_mul(73_856_093) ^ cx.id.y.wrapping_mul(19_349_663);
+            let mut next = 5.0 + hash(seed, 0) * 12.0;
+            let (mut along, mut j) = (0.0f32, 0u32);
+            for w in piece.windows(2) {
+                let (a, b) = (Vec2::from(w[0]), Vec2::from(w[1]));
+                let len = (b - a).length() * um;
+                if len < 1e-3 {
+                    continue;
+                }
+                let dir = (b - a).normalize();
+                let nrm = Vec2::new(dir.y, -dir.x);
+                while next <= along + len {
+                    let at = a + dir * ((next - along) / um);
+                    for side in [1.0f32, -1.0] {
+                        j += 1;
+                        let h = |n: u32| hash(seed ^ j.wrapping_mul(0x9E37_79B9), n);
+                        if out.len() >= FILL_MAX {
+                            return out;
+                        }
+                        // The odd empty plot.
+                        if h(1) < 0.12 {
+                            continue;
+                        }
+                        let (wid, dep) = (7.0 + h(2) * 3.5, 7.5 + h(3) * 3.5);
+                        let setback = half + 2.5 + h(4) * 3.0;
+                        let c = at + nrm * side * ((setback + dep * 0.5) / um);
+                        let cp: [f32; 2] = c.into();
+                        if cp[0] < 0.0 || cp[1] < 0.0 || cp[0] >= ext || cp[1] >= ext {
+                            continue;
+                        }
+                        if near(&mapped, cp, FILL_CLEAR) || near(&placed, cp, wid.max(dep) * 0.5 + 2.5) {
+                            continue;
+                        }
+                        let (hu, hv) = (dir * (wid * 0.5 / um), nrm * (dep * 0.5 / um));
+                        let mut ring: Vec<[f32; 2]> = vec![(c - hu - hv).into(), (c + hu - hv).into(), (c + hu + hv).into(), (c - hu + hv).into()];
+                        // The corners, the middles of the walls and the centre
+                        // must all stand clear of every way and of the water.
+                        let probes = [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0), (0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, 0.0)];
+                        let spots: Vec<[f32; 2]> = probes.iter().map(|(u, v)| (c + hu * *u + hv * *v).into()).collect();
+                        if spots.iter().any(|q| pixel(*q).is_none_or(|i| blocked[i] != 0)) || !plausible(&spots) {
+                            continue;
+                        }
+                        if crate::mvt::signed_area(&ring).signum() != sign {
+                            ring.reverse();
+                        }
+                        raster(&mut placed, RASTER, ext, std::slice::from_ref(&ring), 1);
+                        // One storey or two.
+                        let height = 3.2 + (h(5) * 2.0).floor() * 2.8 + h(6) * 0.6;
+                        out.push(crate::sources::BuildingPoly { rings: vec![ring], height, min_height: 0.0, colour: None });
+                    }
+                    next += 15.0 + hash(seed, j.wrapping_add(7)) * 9.0;
+                }
+                along += len;
+            }
+        }
+    }
+    out
+}
+
 pub fn build(src: &Sources, id: TileId) -> Result<BuildingData> {
     debug_assert_eq!(id.z, DATA_ZOOM);
     let vt = src.vector(id)?;
@@ -2212,6 +2362,17 @@ pub fn build(src: &Sources, id: TileId) -> Result<BuildingData> {
             footprints.push(f);
             groups.push(sort_group(rels[bi].hi));
             raster(&mut built, RASTER, ext, &b.rings[..1], 1);
+        }
+    }
+    // Where the map has streets but no buildings, fill houses line them.
+    let cover = src.landcover(id).ok();
+    let fill = fill_houses(&cx, &vt, &landuse, cover.as_deref().map(|c| c.as_slice()));
+    let fill_rels = relate(cx.unit_m, &fill);
+    for i in 0..fill.len() {
+        if let Some(f) = building(&cx, &mut m, &fill, &fill_rels, i, &hoods, &landuse) {
+            footprints.push(f);
+            groups.push(sort_group(fill_rels[i].hi));
+            raster(&mut built, RASTER, ext, &fill[i].rings[..1], 1);
         }
     }
     let bld_end = [m.main.len(), m.det.len(), m.fine.len(), m.far.len()];
@@ -2291,6 +2452,49 @@ pub fn build(src: &Sources, id: TileId) -> Result<BuildingData> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fill_houses_line_a_bare_street_and_keep_clear_of_the_map() {
+        use crate::sources::{BuildingPoly, RoadLine, RC_MINOR};
+        let (lat, lon) = (46.6f64.to_radians(), 32.7f64.to_radians());
+        let id = TileId::new(14, 9681, 5787);
+        let cx = Ctx { id, ext: 1024.0, unit_m: 1.0, center: geo::lla_to_pos(lat, lon, 0.0), elev: None, atlas: Vec::new(), lat: 46.6, lon: 32.7, region: region(46.6, 32.7) };
+        let street = RoadLine { pts: vec![[100.0, 500.0], [900.0, 500.0]], class: RC_MINOR, brunnel: 0, oneway: false, ramp: false, layer: 0, sub: 0 };
+        // One mapped house beside the street, near its west end.
+        let mapped = BuildingPoly { rings: vec![vec![[295.0, 470.0], [305.0, 470.0], [305.0, 480.0], [295.0, 480.0]]], height: 6.0, min_height: 0.0, colour: None };
+        let vt = VecTile { extent: 1024.0, roads: vec![street], buildings: vec![mapped], ..Default::default() };
+        let residential = vec![LU_RESIDENTIAL; 64 * 64];
+        let houses = fill_houses(&cx, &vt, &residential, None);
+        assert!(houses.len() > 40, "both sides of 800 m of street get houses: {}", houses.len());
+        let half = crate::roads::ribbon_half_width(&vt.roads[0], false);
+        for h in &houses {
+            let r = &h.rings[0];
+            let c = r.iter().fold(Vec2::ZERO, |a, p| a + Vec2::from(*p)) / r.len() as f32;
+            assert!(r.iter().all(|p| (p[1] - 500.0).abs() > half + 1.0), "off the street and its kerb: {r:?}");
+            assert!((c - Vec2::new(300.0, 475.0)).length() > FILL_CLEAR, "clear of the mapped house: {c:?}");
+            assert!(crate::mvt::signed_area(r) > 0.0, "wound like the map's outer rings");
+            assert!((3.0..=9.0).contains(&h.height), "one or two storeys: {}", h.height);
+        }
+        // They never overlap each other.
+        for (i, a) in houses.iter().enumerate() {
+            let ca = a.rings[0].iter().fold(Vec2::ZERO, |s, p| s + Vec2::from(*p)) / 4.0;
+            for b in &houses[i + 1..] {
+                let cb = b.rings[0].iter().fold(Vec2::ZERO, |s, p| s + Vec2::from(*p)) / 4.0;
+                assert!((ca - cb).length() > 6.0, "{ca:?} and {cb:?} overlap");
+            }
+        }
+        // The same street through fields (not built up) stays bare.
+        assert!(fill_houses(&cx, &vt, &vec![0u8; 64 * 64], None).is_empty());
+        // WorldCover's built-up class counts as built up; where the cover
+        // data says otherwise (cropland, 40), residential land use alone does not.
+        let n = crate::landcover::SIZE;
+        assert!(!fill_houses(&cx, &vt, &vec![0u8; 64 * 64], Some(&vec![WC_BUILT; n * n])).is_empty());
+        assert!(fill_houses(&cx, &vt, &residential, Some(&vec![40u8; n * n])).is_empty(), "a residential polygon over fields stays fields");
+        // A lush green aerial photo (a garden, a wood) keeps them away too.
+        let mut green = cx;
+        green.atlas = [60u8, 140, 50, 255].repeat(ATLAS * ATLAS);
+        assert!(fill_houses(&green, &vt, &residential, Some(&vec![WC_BUILT; n * n])).is_empty(), "nothing on a green patch");
+    }
 
     fn footprint(center: Vec3) -> Footprint {
         Footprint { min: [0.0; 2], max: [0.0; 2], ring: Vec::new(), base: 0.0, top: 0.0, kind: 0, col: [0; 3], main: (0, 0), det: (0, 0), fine: (0, 0), far: (0, 0), alive: true, center, area: 0.0, sty: [0; 4], gref: 0.0, roof_col: [0; 3], tiers: Vec::new() }

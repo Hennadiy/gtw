@@ -225,6 +225,19 @@ fn density(class: u8) -> f32 {
     }
 }
 
+/// Town streets (secondary and below with a sidewalk) carry this share of
+/// their nominal traffic; motorways, trunk and primary roads keep all of it.
+const TOWN_TRAFFIC: f32 = 0.7;
+
+/// How many cars a road carries: its class density over every lane, thinned
+/// on town streets.
+fn traffic_weight(p: &crate::roads::Path) -> f32 {
+    let town = p.walk && p.class >= crate::sources::RC_SECONDARY;
+    let ways = if p.oneway { 1.0 } else { 2.0 };
+    let share = if town { TOWN_TRAFFIC } else { 1.0 };
+    p.len * density(p.class) * p.lanes as f32 * ways * share
+}
+
 fn livery(model: u8, h: f32) -> [f32; 3] {
     match model {
         6 => [[0.75, 0.75, 0.72], [0.5, 0.03, 0.02], [0.62, 0.42, 0.02], [0.03, 0.12, 0.35], [0.6, 0.22, 0.02]][(h * 5.0) as usize % 5],
@@ -235,13 +248,13 @@ fn livery(model: u8, h: f32) -> [f32; 3] {
 
 fn place(net: &RoadNet, c: &mut Car, seed: u32) -> bool {
     // Pick a road with probability proportional to how much traffic it carries.
-    let total: f32 = net.paths.iter().map(|p| p.len * density(p.class) * p.lanes as f32 * if p.oneway { 1.0 } else { 2.0 }).sum();
+    let total: f32 = net.paths.iter().map(traffic_weight).sum();
     if total <= 0.0 {
         return false;
     }
     let mut pick = hash(seed, 1) * total;
     for (i, p) in net.paths.iter().enumerate() {
-        let w = p.len * density(p.class) * p.lanes as f32 * if p.oneway { 1.0 } else { 2.0 };
+        let w = traffic_weight(p);
         if pick < w {
             c.path = i as u32;
             c.s = hash(seed, 2) * p.len;
@@ -262,7 +275,7 @@ fn place(net: &RoadNet, c: &mut Car, seed: u32) -> bool {
 }
 
 pub fn spawn(net: &RoadNet, tile_seed: u32) -> Vec<Car> {
-    let want: f32 = net.paths.iter().map(|p| p.len * density(p.class) * p.lanes as f32 * if p.oneway { 1.0 } else { 2.0 }).sum();
+    let want: f32 = net.paths.iter().map(traffic_weight).sum();
     let n = (want as usize).min(520);
     let mut cars = Vec::with_capacity(n);
     for k in 0..n as u32 {
@@ -289,7 +302,10 @@ pub fn pose(net: &RoadNet, c: &Car, up: Vec3) -> (Vec3, Vec3) {
     }
     let right = d.cross(up).normalize_or_zero();
     let off = if p.oneway { (c.lane as f32 + 0.5 - p.lanes as f32 * 0.5) * p.lane_w } else { (c.lane as f32 + 0.5) * p.lane_w * if net.left { -1.0 } else { 1.0 } };
-    (pos + right * off, d)
+    // The ribbon's cross-slope: `off` is to the right of the way the car
+    // drives, which is the path's own right only when it drives forward.
+    let lift = p.lift_at(c.s, if c.fwd { off } else { -off });
+    (pos + right * off + up * lift, d)
 }
 
 /// Pick the way onward from a node. Returns (path, distance along, forward).

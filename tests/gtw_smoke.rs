@@ -212,6 +212,41 @@ fn bails_out_of_a_moving_car_headless() {
 }
 
 #[test]
+fn quick_car_switches_between_car_and_foot_headless() {
+    let _gpu = gpu_lock();
+    // On foot on flat dry ground: K brings a car and gets in, K gets out,
+    // and K again takes back the car just left rather than a new one.
+    let mut c = bin();
+    c.args([
+        "--headless",
+        "--flat",
+        "--start",
+        "foot",
+        "--quick-car",
+        "1",
+        "--lat",
+        "-34.60",
+        "--lon",
+        "-58.45",
+        "--no-save",
+        "--mute",
+        "--offline",
+        "--weather",
+        "clear",
+        "--graphics",
+        "very-low",
+        "--render-scale",
+        "0.35",
+    ]);
+    let (ok, text) = run_with_limit(c, Duration::from_secs(120));
+    assert!(ok, "headless quick car run failed: {text}");
+    assert!(text.contains("quick car 1: into a fresh car (driving)"), "K on foot gets into a car: {text}");
+    assert!(text.contains("quick car 2: back on foot (on foot)"), "K in the car gets out: {text}");
+    assert!(text.contains("quick car 3: back into the same car (driving)"), "K again takes the same car back: {text}");
+    assert!(!text.to_lowercase().contains("panicked"), "no panic: {text}");
+}
+
+#[test]
 fn crowd_check_walks_crosses_and_reacts_headless() {
     // A deterministic synthetic street: 100+ people walk it, cross at the
     // painted zebra, are hit by a car and startle at gunfire. No window, no

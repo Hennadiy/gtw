@@ -95,10 +95,11 @@ All bindings can be customized in **Settings → Controls**, which has separate 
 | Look up / down / left / right | `Arrow Up` / `Arrow Down` / `Arrow Left` / `Arrow Right` |
 | Sprint (hold) | `Left Shift` |
 | Jump | `Space` |
-| Get in / interact | `E` |
+| Get in / interact | `F` |
+| Quick switch to a car (takes back the one you left nearby, or brings one) | `K` |
 | First / third person | `V` |
 | Next weapon (unarmed, rifle, rocket launcher) | `X` or mouse wheel |
-| Fire | `F` or left mouse button |
+| Fire | Left mouse button or `E` |
 | Aim (hold) | `Q` or right mouse button |
 | Reload | `Z` |
 
@@ -111,7 +112,8 @@ With a weapon in hand, the mouse turns the view and the body follows it, and `A`
 | Throttle / brake and reverse | `W` / `S` |
 | Steer left / right | `A` / `D` |
 | Handbrake | `Left Shift` |
-| Get out / bail out when moving | `E` or `F7` |
+| Get out / bail out when moving | `F` or `F7` |
+| Quick switch back to on foot | `K` |
 | Horn | `B` |
 
 ### In flight
@@ -141,7 +143,7 @@ With a weapon in hand, the mouse turns the view and the body follows it, and `A`
 
 Press `F7` in flight (or let go of the gamepad's Y on its own) to leave the aircraft. Every bailout begins in freefall: `W`/`S` track forward and back, `A`/`D` turn, and `Space`, the gamepad's A or the on-screen `OPEN PARACHUTE` button opens the canopy when you choose. Under canopy, `A`/`D` steer, `W` speeds up, and `S` flares for a softer touchdown. `C`/`V` switches between the shoulder and eye cameras, and `R` puts you on the last safe ground if you want out of the fall.
 
-In a car, `F7` (or `E` / the gamepad's Y while it is moving) bails out: the car keeps rolling driverless, while the body leaves with its speed, lands, somersaults and stands up. Below walking-to-jogging pace the same key is an ordinary stop-and-get-out.
+In a car, `F7` (or `F` / the gamepad's Y while it is moving) bails out: the car keeps rolling driverless, while the body leaves with its speed, lands, somersaults and stands up. Below walking-to-jogging pace the same key is an ordinary stop-and-get-out.
 
 ### Everywhere
 

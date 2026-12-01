@@ -139,8 +139,24 @@ pub fn tuning(model: u8) -> Tuning {
 }
 
 /// How fast the steering goes out towards full lock, and back (per second).
-const STEER_RATE: f64 = 5.0;
-const STEER_RETURN: f64 = 9.0;
+const STEER_RATE: f64 = 6.5;
+const STEER_RETURN: f64 = 10.0;
+/// Arcade launch: extra engine pull off the line, fading out by the top
+/// speed so the tuned top speeds stay where they are.
+const ARCADE_LAUNCH: f64 = 0.8;
+/// Arcade tyres put this much more of the weight down as drive and braking
+/// than a road car's.
+const ARCADE_TRACTION: f64 = 1.3;
+/// Brake strength as a share of the tyres' friction.
+const BRAKE_SHARE: f64 = 1.05;
+/// How fast the body's turn follows the wheels (per second): briskly with
+/// the tyres gripping, lazily in a slide, so a drift carries its rotation and
+/// counter-steer catches it rather than snapping straight.
+const YAW_GRIP: f64 = 12.0;
+const YAW_SLIDE: f64 = 3.5;
+/// How fast the rear grip comes back after the handbrake is let go (per
+/// second): the drift unwinds over a fraction of a second, not in one frame.
+const SLIDE_RECOVER: f64 = 2.2;
 /// Sideways grip, as a share of the tyres' real friction: arcade handling.
 const ARCADE_GRIP: f64 = 1.45;
 /// The fastest the car may turn, as lateral acceleration over the tyres'
@@ -308,6 +324,11 @@ pub struct Vehicle {
     /// A short pause after a traffic impact, so a car shunting the player does
     /// not deal damage every substep.
     traffic_cool: f64,
+    /// The body's turn rate (rad/s), which follows the wheels with a little
+    /// momentum.
+    yaw_rate: f64,
+    /// 0 with the rear tyres gripping, 1 in a full handbrake slide.
+    slide: f64,
 }
 
 impl Vehicle {
@@ -320,7 +341,7 @@ impl Vehicle {
         let yaw = if yaw.is_finite() { yaw } else { 0.0 };
         let cda = drag_area(&tuning);
         let g = cars::player_geom(model);
-        Self { model, colour, pos, vel: DVec3::ZERO, yaw, gear: 1, damage: VehicleDamage::intact(), steer: 0.0, grounded: false, water: false, wheel_spin: 0.0, roll: 0.0, pitch: 0.0, rpm: 0.0, load: 0.0, brake: 0.0, handbrake: false, distance: 0.0, extent: g.half, length: CAR_LEN[model as usize] as f64, width_m: g.half[0] * 2.0, tuning, cda, spawn_grace: 1.0, traffic_cool: 0.0 }
+        Self { model, colour, pos, vel: DVec3::ZERO, yaw, gear: 1, damage: VehicleDamage::intact(), steer: 0.0, grounded: false, water: false, wheel_spin: 0.0, roll: 0.0, pitch: 0.0, rpm: 0.0, load: 0.0, brake: 0.0, handbrake: false, distance: 0.0, extent: g.half, length: CAR_LEN[model as usize] as f64, width_m: g.half[0] * 2.0, tuning, cda, spawn_grace: 1.0, traffic_cool: 0.0, yaw_rate: 0.0, slide: 0.0 }
     }
 
     /// Length and width for the collision box and the drawn meshes (m).
@@ -377,6 +398,8 @@ impl Vehicle {
         self.load = 0.0;
         self.brake = 0.0;
         self.handbrake = false;
+        self.yaw_rate = 0.0;
+        self.slide = 0.0;
     }
 
     /// How fast the engine should be turning in `gear` at `v` m/s.
@@ -485,10 +508,26 @@ impl Vehicle {
             // little above what the tyres hold sideways, so a hard turn at
             // speed lets the tail step out. With the rear locked the car
             // rotates past that further.
-            let cap = mu * GRAVITY * ARCADE_TURN / v_long.abs().max(2.0);
-            let cap = if c.handbrake { (cap * 1.6).max(0.9) } else { cap };
+            // The rear lets go at once on the handbrake and finds its grip
+            // again over a fraction of a second after it.
+            self.slide = if c.handbrake { 1.0 } else { (self.slide - SLIDE_RECOVER * h).max(0.0) };
+            // The cap is on the speed over the ground, not just the forward
+            // part of it: in a slide the forward part falls as the body swings
+            // round, and a cap on it alone would rise and wind the slide up
+            // into a spin.
+            let v_ground = (self.vel - up * self.vel.dot(up)).length();
+            let cap = mu * GRAVITY * ARCADE_TURN / v_ground.max(v_long.abs()).max(2.0);
+            let cap = cap + ((cap * 1.35).max(1.3) - cap) * self.slide;
             yaw_rate = yaw_rate.clamp(-cap, cap);
-            self.yaw = (self.yaw + yaw_rate * h).rem_euclid(std::f64::consts::TAU);
+            // The body follows the wheels with a little momentum: brisk while
+            // the tyres grip, lazy in a slide (so a drift holds its angle and
+            // opposite lock catches it).
+            let follow = YAW_GRIP + (YAW_SLIDE - YAW_GRIP) * self.slide;
+            self.yaw_rate += (yaw_rate - self.yaw_rate) * (1.0 - (-follow * h).exp());
+            if !self.yaw_rate.is_finite() {
+                self.yaw_rate = 0.0;
+            }
+            self.yaw = (self.yaw + self.yaw_rate * h).rem_euclid(std::f64::consts::TAU);
             fwd = self.forward();
             right = fwd.cross(up).normalize_or_zero();
             v_long = self.vel.dot(fwd);
@@ -502,7 +541,7 @@ impl Vehicle {
 
             // Engine, brakes and resistance.
             let share = self.tuning.drive.share();
-            let traction = mu * self.tuning.mass * GRAVITY * share;
+            let traction = mu * self.tuning.mass * GRAVITY * share * ARCADE_TRACTION;
             let drive_gear = if self.gear < 0 { c.brake } else { c.throttle };
             let engine = if wrecked || water || self.damage.engine <= 0.0 { 0.0 } else { self.tuning.power * self.damage.engine as f64 };
             let mut force = 0.0;
@@ -512,11 +551,14 @@ impl Vehicle {
                 let rpm = self.rpm_for(self.gear.max(1), v_long);
                 let peak = torque_curve(self.rpm_for(TOP_GEAR, self.tuning.top)).max(0.1);
                 let curve = (torque_curve(rpm) / peak).clamp(0.45, 1.15);
-                let f = (engine * curve / v_long.abs().max(2.0)).min(traction);
+                // Arcade launch: a strong pull off the line that fades to
+                // nothing at the top speed.
+                let launch = 1.0 + ARCADE_LAUNCH * (1.0 - v_long.abs() / self.tuning.top.max(1.0)).clamp(0.0, 1.0);
+                let f = (engine * curve * launch / v_long.abs().max(2.0)).min(traction);
                 force = if self.gear < 0 { -f * drive_gear } else { f * drive_gear };
             }
             let brake_in = if self.gear < 0 { c.throttle } else { c.brake };
-            let brake_force = brake_in * mu * self.tuning.mass * GRAVITY * 0.85;
+            let brake_force = brake_in * mu * self.tuning.mass * GRAVITY * BRAKE_SHARE;
             let hand_force = if c.handbrake { mu * self.tuning.mass * GRAVITY * 0.18 } else { 0.0 };
             let rr = (surface.rolling() as f64 + self.damage.wheel_drag as f64) * self.tuning.mass * GRAVITY;
             let drag = 0.5 * RHO * self.cda * v_long * v_long;
@@ -534,12 +576,12 @@ impl Vehicle {
             v_lat += slope_lat * h;
             // With the wheel straight the tyres bite harder, so a slide
             // gathers itself up instead of carrying on.
-            let settle = if c.handbrake { 1.0 } else { 1.0 + 0.6 * (1.0 - steer.abs()) };
-            let grip = mu * GRAVITY * ARCADE_GRIP * settle * if c.handbrake { 0.32 } else { 1.0 };
+            let settle = 1.0 + 0.6 * (1.0 - steer.abs()) * (1.0 - self.slide);
+            let grip = mu * GRAVITY * ARCADE_GRIP * settle * (1.0 - 0.68 * self.slide);
             let max_change = grip * h;
             let slid = (v_lat - v_lat.clamp(-max_change, max_change)).abs();
             v_lat -= v_lat.clamp(-max_change, max_change);
-            if c.handbrake && slid > 0.01 {
+            if self.slide > 0.0 && slid > 0.01 {
                 // Scrubbing sideways slows the car: a little, per second.
                 v_long -= v_long.signum() * slid * 1.5 * h;
             }
@@ -594,8 +636,10 @@ impl Vehicle {
             }
             self.distance += step.length();
         } else {
-            // In the air, or sliding down a slope too steep to hold.
+            // In the air, or sliding down a slope too steep to hold. The turn
+            // the wheels gave dies away, so the car does not land spinning.
             self.grounded = false;
+            self.yaw_rate *= (1.0 - 3.0 * h).max(0.0);
             self.vel += -up * GRAVITY * h;
             if steep {
                 let g = -up * GRAVITY;
@@ -1136,6 +1180,43 @@ mod tests {
     }
 
     #[test]
+    fn arcade_launch_is_quick_and_the_top_speed_is_unchanged() {
+        // The sedan reaches 100 km/h in well under 7 s, arcade-quick.
+        let (mut v, w) = car(0, Surface::Asphalt);
+        let c = VehicleControls { throttle: 1.0, ..Default::default() };
+        let mut t = 0.0;
+        while v.speed() < 27.8 && t < 20.0 {
+            v.step(1.0 / 120.0, &c, &w, &SurfaceWeather::default(), &[]);
+            t += 1.0 / 120.0;
+        }
+        assert!(t < 7.0, "0-100 km/h in {t:.1} s");
+        // The launch fades out: the tuned top speed still holds.
+        let s = drive(&mut v, &w, c, 60.0);
+        let top = v.tuning.top;
+        assert!((s.speed - top).abs() < top * 0.08, "top {:.1}, want {top:.1}", s.speed);
+    }
+
+    #[test]
+    fn a_drift_unwinds_after_the_handbrake_and_counter_steer_catches_it() {
+        // Kick the tail out with the handbrake, then let go: the grip comes
+        // back over a fraction of a second, not in one substep.
+        let (mut v, w) = car(0, Surface::Asphalt);
+        v.vel = v.forward() * 20.0;
+        drive(&mut v, &w, VehicleControls { steer: 1.0, handbrake: true, throttle: 0.5, ..Default::default() }, 0.6);
+        let right_after = v.step(1.0 / 120.0, &VehicleControls { steer: 1.0, throttle: 0.5, ..Default::default() }, &w, &SurfaceWeather::default(), &[]);
+        assert!(v.slide > 0.9, "still sliding just after the release: {:.2}", v.slide);
+        assert!(right_after.lateral.abs() > 0.5, "the tail is still out: {:.2}", right_after.lateral);
+        // Opposite lock slows the rotation instead of the car snapping straight.
+        let turning = v.yaw_rate;
+        drive(&mut v, &w, VehicleControls { steer: -1.0, throttle: 0.5, ..Default::default() }, 0.25);
+        assert!(v.yaw_rate.abs() < turning.abs(), "counter-steer catches it: {:.2} -> {:.2}", turning, v.yaw_rate);
+        // Straight again and fully gripping a second later.
+        let s = drive(&mut v, &w, VehicleControls { throttle: 0.5, ..Default::default() }, 1.5);
+        assert_eq!(v.slide, 0.0);
+        assert!(s.lateral.abs() < 0.5, "gathered up: {:.2} m/s sideways", s.lateral);
+    }
+
+    #[test]
     fn every_surface_has_its_grip_and_rolling_resistance() {
         let classes = [Surface::Asphalt, Surface::Concrete, Surface::Rock, Surface::Dirt, Surface::Grass, Surface::Sand];
         let mut speeds = Vec::new();
@@ -1546,3 +1627,4 @@ mod tests {
         assert!(back < stopped - 2.0, "reversed clear: {back:.2} m");
     }
 }
+

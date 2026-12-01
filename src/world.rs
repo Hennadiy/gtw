@@ -1205,6 +1205,7 @@ impl World {
             edge: [0, 0],
             junctions: Vec::new(),
             keep_clear: Vec::new(),
+            lift: Vec::new(),
         };
         let net = RoadNet { paths: vec![path], ..Default::default() };
         let car = cars::placed(0, half + 2.8, speed.max(0.0), 0, [0.62, 0.08, 0.05]);
@@ -1819,13 +1820,29 @@ impl World {
                 let Some(q) = pedestrians::pose(&b.net, p, up) else { continue };
                 let root = b.center + q.pos.as_dvec3();
                 let d2 = (root - cam).length_squared();
-                // A nearby body is always drawn, even at 3 a.m.: it is the one
-                // the player can bump into. Rank only thins the far crowd.
-                if p.rank > activity && d2 > 65.0 * 65.0 {
+                let d = d2.sqrt();
+                // How much of this body shows (0..1). A nearby body is always
+                // drawn, even at 3 a.m.: it is the one the player can bump
+                // into. Rank only thins the far crowd, and each body fades
+                // out over a few metres at a distance of its own, so the
+                // thinning never pops a whole street in at one radius; the
+                // crowd also fades out toward the draw distance.
+                let mut show = 1.0 - pedestrians::fade(pedestrians::DRAW_FAR - 35.0, pedestrians::DRAW_FAR, d);
+                if p.rank > activity {
+                    let at = 65.0 + 30.0 * crate::buildings::hash(p.seed, 77) as f64;
+                    show *= 1.0 - pedestrians::fade(at - 12.0, at, d);
+                }
+                if show <= 0.003 {
                     continue;
                 }
-                match pedestrians::lod(d2) {
-                    pedestrians::Lod::Near => {
+                // Near rig and far body cross-fade over the LOD band: the near
+                // one draws the screen-door values [0, cut), the far one
+                // [cut, show), so between them the body is drawn exactly once.
+                let far_share = pedestrians::fade(pedestrians::FAR_LOD - 6.0, pedestrians::FAR_LOD + 6.0, d);
+                let cut = show * (1.0 - far_share);
+                if cut > 0.003 {
+                    let first = out.len();
+                    {
                         let mut rig = crate::avatar::pose(&crate::avatar::Motion { phase: q.phase, speed: q.speed, forward: q.speed, side: 0.0, time: self.frame as f64 / 60.0 + p.seed as f64, ..Default::default() });
                         if q.lying > 0.0 {
                             let rot = glam::Mat4::from_rotation_x(q.lying * std::f32::consts::FRAC_PI_2);
@@ -1840,8 +1857,18 @@ impl World {
                         }
                         crate::avatar::instances_scaled(cam, root, q.yaw, &rig, q.style, q.scale, out);
                     }
-                    pedestrians::Lod::Far => pedestrians::far_instance(root, cam, q.yaw, q.style, q.scale, q.lying, out),
-                    pedestrians::Lod::Hidden => {}
+                    let code = pedestrians::screen_door(0.0, cut);
+                    for (_, inst) in &mut out[first..] {
+                        inst.ext[0] = code;
+                    }
+                }
+                if show - cut > 0.003 {
+                    let first = out.len();
+                    pedestrians::far_instance(root, cam, q.yaw, q.style, q.scale, q.lying, out);
+                    let code = pedestrians::screen_door(cut, show);
+                    for (_, inst) in &mut out[first..] {
+                        inst.ext[0] = code;
+                    }
                 }
             }
         }
@@ -3329,6 +3356,7 @@ mod tests {
             edge: [0, 0],
             junctions: Vec::new(),
             keep_clear: Vec::new(),
+            lift: Vec::new(),
         };
         let net = RoadNet { paths: vec![path(0.0, false), path(8.0, true)], ..Default::default() };
         let road_index = RoadIndex::build(&net, ext, unit_m);
@@ -3699,6 +3727,7 @@ mod tests {
                 edge: [0, 0],
                 junctions: Vec::new(),
                 keep_clear: Vec::new(),
+                lift: Vec::new(),
             });
         }
         let net = RoadNet { paths, ..Default::default() };

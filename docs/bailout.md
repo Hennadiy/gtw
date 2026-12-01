@@ -17,7 +17,7 @@ certified skydiving simulation.
 | Where | Input | Does |
 | --- | --- | --- |
 | In flight | `F7`, or the gamepad's Y alone | Bail out |
-| In a moving car | `F7`, `E`, or the gamepad's Y | Bail out; the car carries on driverless |
+| In a moving car | `F7`, `F`, or the gamepad's Y | Bail out; the car carries on driverless |
 | Freefall | `W` / `S` | Track forward / back |
 | Freefall | `A` / `D` | Turn |
 | Freefall | `Space`, the gamepad's A, or the `OPEN PARACHUTE` button | Open the parachute |
@@ -47,7 +47,7 @@ controller uses.
 
 ## Leaving a moving car
 
-Above about 4 m/s (14 km/h), `E`, `F7` or the gamepad's Y is a bailout rather
+Above about 4 m/s (14 km/h), `F`, `F7` or the gamepad's Y is a bailout rather
 than an ordinary stop-and-get-out. The body leaves on the clear side with the
 car's velocity, plus a sideways push and a small upward hop. It then lands,
 somersaults forward along the ground for about 1.15 s, then plants a hand and
@@ -167,6 +167,6 @@ cargo run --release -- --headless --flat --start car --car-bailout 1 \
 For a manual check, fly at 500, 3,000 and 10,000 m, press `F7`, pull at
 different heights, steer downwind and upwind, and land on a runway, a field,
 a city street and water. Watch the empty aircraft in the chase view while
-under canopy. In a car, drive to walking pace, then to speed, and press `E`
+under canopy. In a car, drive to walking pace, then to speed, and press `F`
 or `F7` both times: the slow one is a step out, the fast one leaves the car
 rolling and the body tumbling.

@@ -650,7 +650,10 @@ pub(crate) fn body(s: &Spec, lod: bool) -> MB {
             m.poly(&[r[i], r[j], mir(r[j]), mir(r[i])], col);
         }
     }
-    m.smooth(0.86);
+    // Round the shoulders, roof edges and bonnet in the shading (about 44°):
+    // the material edges (glass, trim, lamps) stay sharp, as `smooth` never
+    // blends across them.
+    m.smooth(0.72);
     // Wheel wells: the inner wall of each arch.
     let ra = s.arch_r();
     for &af in s.axles {

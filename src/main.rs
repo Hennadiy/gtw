@@ -115,6 +115,9 @@ impl Mode {
 
 /// How close a car must be on foot to flag it down or get into it (m).
 const TALK_RADIUS: f64 = 3.2;
+/// The quick car switch takes back the car left behind when it is this close
+/// (m); farther away it brings a fresh one.
+const QUICK_CAR_REUSE: f64 = 40.0;
 
 /// How close a parked aircraft must be on foot to get into it (m).
 const AIRCRAFT_REACH: f64 = 15.0;
@@ -619,11 +622,14 @@ struct Args {
     /// --car-bailout SECONDS: drive a car at speed and bail out after this
     /// long, for the smoke run and scripted checks
     car_bailout: Option<f64>,
+    /// --quick-car SECONDS: press the quick car switch three times from this
+    /// second on (into a car, out, back into the same car), for the smoke run
+    quick_car: Option<f64>,
     /// --no-save: neither load a resume snapshot nor write one (automated runs)
     no_save: bool,
 }
 
-const CLI_USAGE: &str = "gtw [--version] [--menu | --no-menu] [--start foot|car|plane] [--flat] [--carjack] [--firefight] [--crowd-check] [--bailout SECONDS] [--car-bailout SECONDS] [--no-save] [--menu-screen main|fly|aircraft|settings] [--menu-view LAT,LON,ALT_M] [--hangar mine|download[:FOLDER]] [--place \"city or address\"] [--lat D --lon D] [--alt M | --agl M] [--heading DEG] [--speed KT] [--time HOURS] [--time-rate X] [--day 0..364] [--clouds 0..1] [--storms 0..1] [--alto 0..1] [--wind KT,FROM_DEG] [--haze 0.2..40] [--rain 0..1] [--rain-at KM,BEARING] [--wet 0..1] [--birds off|low|medium|high] [--flock gull|crow|starling|buzzard|goose,KM[,BEARING[,AGL_M]]] [--snow auto|off|always] [--weather [clear|fair|hazy|overcast|windy|storm]] [--storm-at KM,BEARING[,RADIUS_KM][,shower|thunder|severe|supercell]] [--squall-at KM,BEARING[,LENGTH_KM]] [--strike cg|ic,KM,BEARING@SECONDS] [--flight-menu SECONDS] [--pause-menu flight|places|radio|weather|game|settings[:SECTION]|controls|failures[@SECONDS]] [--settings general|graphics|sound|camera|controls|map] [--airport CODE [--runway 28L] [--approach]] [--aircraft KEY] [--max-zoom 8..19] [--cockpit | --tail-view] [--fov DEG] [--no-vsync] [--no-taa] [--graphics very-low|low|medium|high|ultra] [--storm-quality low|medium|high|ultra] [--contrails | --no-contrails] [--dynamic FPS] [--render-scale 0.35..2] [--upscaler bilinear|fsr1|fsr3|fsr4] [--fsr4-install] [--headless] [--minimap plan|satellite] [--minimap-up north|heading] [--full-map] [--fps-log] [--bench SECONDS] [--mute] [--lang CODE] [--fuel 0..1] [--cold] [--arcade] [--mcp | --no-mcp] [--mcp-port PORT] [--offline] [--imagery URL_TEMPLATE] [--google | --no-google] [--photoreal | --no-photoreal] [--photo-detail low|medium|high|ultra] [--no-pave] [--google-key KEY] [--hold SECONDS] [--no-scenery] [--surface-probe LAT,LON] [--livery N] [--still] [--boost-at SECONDS] [--stage-at SECONDS] [--engines GROUP] [--ship] [--damage ...]";
+const CLI_USAGE: &str = "gtw [--version] [--menu | --no-menu] [--start foot|car|plane] [--flat] [--carjack] [--firefight] [--crowd-check] [--bailout SECONDS] [--car-bailout SECONDS] [--quick-car SECONDS] [--no-save] [--menu-screen main|fly|aircraft|settings] [--menu-view LAT,LON,ALT_M] [--hangar mine|download[:FOLDER]] [--place \"city or address\"] [--lat D --lon D] [--alt M | --agl M] [--heading DEG] [--speed KT] [--time HOURS] [--time-rate X] [--day 0..364] [--clouds 0..1] [--storms 0..1] [--alto 0..1] [--wind KT,FROM_DEG] [--haze 0.2..40] [--rain 0..1] [--rain-at KM,BEARING] [--wet 0..1] [--birds off|low|medium|high] [--flock gull|crow|starling|buzzard|goose,KM[,BEARING[,AGL_M]]] [--snow auto|off|always] [--weather [clear|fair|hazy|overcast|windy|storm]] [--storm-at KM,BEARING[,RADIUS_KM][,shower|thunder|severe|supercell]] [--squall-at KM,BEARING[,LENGTH_KM]] [--strike cg|ic,KM,BEARING@SECONDS] [--flight-menu SECONDS] [--pause-menu flight|places|radio|weather|game|settings[:SECTION]|controls|failures[@SECONDS]] [--settings general|graphics|sound|camera|controls|map] [--airport CODE [--runway 28L] [--approach]] [--aircraft KEY] [--max-zoom 8..19] [--cockpit | --tail-view] [--fov DEG] [--no-vsync] [--no-taa] [--graphics very-low|low|medium|high|ultra] [--storm-quality low|medium|high|ultra] [--contrails | --no-contrails] [--dynamic FPS] [--render-scale 0.35..2] [--upscaler bilinear|fsr1|fsr3|fsr4] [--fsr4-install] [--headless] [--minimap plan|satellite] [--minimap-up north|heading] [--full-map] [--fps-log] [--bench SECONDS] [--mute] [--lang CODE] [--fuel 0..1] [--cold] [--arcade] [--mcp | --no-mcp] [--mcp-port PORT] [--offline] [--imagery URL_TEMPLATE] [--google | --no-google] [--photoreal | --no-photoreal] [--photo-detail low|medium|high|ultra] [--no-pave] [--google-key KEY] [--hold SECONDS] [--no-scenery] [--surface-probe LAT,LON] [--livery N] [--still] [--boost-at SECONDS] [--stage-at SECONDS] [--engines GROUP] [--ship] [--damage ...]";
 
 fn parse_args() -> Args {
     let v: Vec<String> = std::env::args().skip(1).collect();
@@ -740,6 +746,7 @@ fn parse_args_from(v: &[String]) -> Result<Args, String> {
         crowd_check: false,
         bailout: None,
         car_bailout: None,
+        quick_car: None,
         no_save: false,
     };
     let mut i = 0;
@@ -862,6 +869,13 @@ fn parse_args_from(v: &[String]) -> Result<Args, String> {
                     return Err(format!("{flag}: seconds must be zero or more"));
                 }
                 a.car_bailout = Some(t);
+            }
+            "--quick-car" => {
+                let t = req_num(flag, i)?;
+                if t < 0.0 {
+                    return Err(format!("{flag}: seconds must be zero or more"));
+                }
+                a.quick_car = Some(t);
             }
             "--no-save" => {
                 a.no_save = true;
@@ -1465,6 +1479,10 @@ struct Game {
     pit_blocks: Vec<(usize, Vec3, Vec3)>,
     cam_yaw: f64,
     cam_pitch: f64,
+    /// Seconds since the mouse last moved the view: on the ground the camera
+    /// stays where the mouse put it, and only swings back behind the car once
+    /// the mouse has been still for a moment (as in GTA).
+    look_idle: f64,
     cam_dist: f64,
     cam_mode: u8,
     view_before_tail: u8,
@@ -1665,6 +1683,9 @@ struct Game {
     /// --car-bailout: when to leave the moving car, and whether the scripted
     /// run has left it and come back to the ground.
     car_bailout_at: Option<f64>,
+    /// --quick-car: when the scripted switches start, and how many are done
+    quick_car_at: Option<f64>,
+    quick_car_step: u8,
     car_bailout_done: bool,
     car_bailout_finished: bool,
     /// The player was in the hood view; the roll forces the third-person
@@ -2211,7 +2232,7 @@ impl Game {
         let mut g = Self {
             gkey: src.google.key(), gkey_show: false, gm_logo: None, stills: std::collections::HashMap::new(), window, r, world, src, spec, model, piece_mesh, group_mesh, piece_cut, piece_inner, group_pivots, hangar: Vec::new(), building: Vec::new(), crashed: false, crash: None, crash_real: 0.0, egui_ctx, egui_state, keys: HashSet::new(), drag: false, lean_drag: None, last_cursor: None,
             minimap: minimap::Minimap::new(&prefs),
-            cam_yaw: cam_yaw0, cam_pitch: cam_pitch0, cam_dist: cd, cam_mode: args.start_view.unwrap_or(prefs.cam_mode), view_before_tail: 0, cam_pos, cam_dir: -plane.forward(), cam_look: plane.pos, orbit: 0.0, cam_rise: 0.0, cam_clear_t: 0.0, cam_ang: None, cam_hold: 0.0,
+            cam_yaw: cam_yaw0, cam_pitch: cam_pitch0, look_idle: 10.0, cam_dist: cd, cam_mode: args.start_view.unwrap_or(prefs.cam_mode), view_before_tail: 0, cam_pos, cam_dir: -plane.forward(), cam_look: plane.pos, orbit: 0.0, cam_rise: 0.0, cam_clear_t: 0.0, cam_ang: None, cam_hold: 0.0,
             utc: (args.hour - lon / 15.0).rem_euclid(24.0), doy: args.day.unwrap_or(doy), wx, time: 0.0, real: 0.0, last: Instant::now(), acc: 0.0, wave_off: DVec2::ZERO, shore: shore::Shore::default(), ocean_off: DVec2::ZERO, prev_cam: cam_pos, prev_vp: [[0.0; 4]; 4], gfx, gfx_applied: None, gfx_eff: gfx, dynq: dynamic::Dynamic::default(), storms_seen: false, dyn_cli: args.dynamic.is_some(), prev_plane: Mat4::IDENTITY, plane_box, lamps,
             frame: 0, fps: 60.0, fps_log: (args.fps_log, Instant::now(), 0, 0.0), paused: false, show_help: false, show_hud: !args.no_hud && prefs.show_hud, hud_cockpit: prefs.hud_cockpit, path_marker: prefs.path_marker, arcade: args.arcade || prefs.arcade, goto_open: false, goto_text: String::new(), goto_rx: None,
             status, status_until: 8.0, shots: args.shots.clone(), crash_at: args.crash_at, boost_at: args.boost_at, stage_at: args.stage_at, engines: args.engines, hold: args.hold, gilrs: open_gamepads(), pad: Controls::default(), pad_id: None, pad_fixed: Vec::new(), pad_events: Vec::new(), pad_move: None, pad_skip: None, pad_rep: None, pad_home: false, pad_y: false, pad_y_combo: false, pad_held: Vec::new(), pad_note: (String::new(), 0.0), pad_aim: false, pad_live: None, ap: autopilot::Autopilot::default(), ap_off_t: -100.0, ap_script: args.ap_script.clone(), cam_home: (cam_yaw0, cam_pitch0), rng: crash::Rng(secs.to_bits() | 1),
@@ -2228,6 +2249,8 @@ impl Game {
             bailout_done: false,
             bailout_finished: false,
             car_bailout_at: args.car_bailout,
+            quick_car_at: args.quick_car,
+            quick_car_step: 0,
             car_bailout_done: false,
             car_bailout_finished: false,
             car_bailout_restore_view: false,
@@ -2679,6 +2702,33 @@ impl Game {
         self.last_car = None;
         self.status = t!("ground.in_the_car").into();
         self.status_until = self.real + 2.0;
+    }
+
+    /// The quick switch between on foot and driving. In a car it gets out
+    /// (as F does). On foot it takes the car left behind if it is still
+    /// close by, or else puts a fresh car under the player, facing the way
+    /// they face, and gets in.
+    fn quick_car(&mut self) {
+        match self.mode {
+            Mode::Drive => self.leave_car(),
+            Mode::Walk => {
+                if self.character.car_bailout.is_some() || self.character.fall.is_some() {
+                    return;
+                }
+                if let Some(v) = self.last_car.as_ref().filter(|v| (v.pos - self.character.pos).length() < QUICK_CAR_REUSE) {
+                    let v = v.clone();
+                    return self.enter_car(v);
+                }
+                let at = character::safe_point(&self.world, self.character.pos).unwrap_or(self.character.pos);
+                // A fresh car is a different one each time: a saloon, hatch,
+                // SUV or coupé in a colour seen on real roads.
+                let seed = (self.real * 1000.0) as u32 ^ self.frame as u32;
+                let model = [0u8, 1, 2, 5][(crate::buildings::hash(seed, 1) * 4.0) as usize % 4];
+                let colour = roads::paint(crate::buildings::hash(seed, 2));
+                self.enter_car(vehicle::Vehicle::spawn(model, colour, at, self.character.yaw));
+            }
+            _ => {}
+        }
     }
 
     /// Get out of the car: a step out when it is stopped or crawling, a
@@ -4447,13 +4497,12 @@ impl Game {
         let sprint = k("sprint") || self.pad_ground_sprint;
         let jump = k("jump") || self.pad_jump;
         if !padui::active() {
-            // The keyboard steers the body, and the camera stays behind it
-            // (the camera code follows `character.yaw`): W walks on, A and D
-            // turn, S backs up at a walk without turning round.
-            let (fwd, back) = (k("move_forward"), k("move_back"));
-            let forward = if fwd { 1.0 } else if back { -0.4 } else { 0.0 };
-            let turn = (k("move_right") as i32 - k("move_left") as i32) as f64;
-            return character::CharacterControls { forward, right: 0.0, sprint: sprint && fwd, jump, heading: None, turn, hold_facing: back && !fwd };
+            // As in GTA: W, A, S and D walk away from, left of, toward and
+            // right of the camera, and the body turns to face the way it goes;
+            // the mouse moves the camera round it.
+            let forward = (k("move_forward") as i32 - k("move_back") as i32) as f64;
+            let right = (k("move_right") as i32 - k("move_left") as i32) as f64;
+            return character::CharacterControls { forward, right, sprint, jump, heading: Some(self.cam_yaw), ..Default::default() };
         }
         let forward = (k("move_forward") as i32 - k("move_back") as i32) as f64 - self.pad.pitch;
         let right = (k("move_right") as i32 - k("move_left") as i32) as f64 + self.pad.roll;
@@ -5787,7 +5836,7 @@ impl Game {
     fn sync_mouse_capture(&mut self) {
         // The cockpit view takes the mouse, and so does a weapon in hand on foot.
         let want = self.window.has_focus()
-            && ((self.mode == Mode::Fly && self.cam_mode == 1) || self.shooter_mode())
+            && ((self.mode == Mode::Fly && self.cam_mode == 1) || self.shooter_mode() || self.mode == Mode::Walk || self.mode == Mode::Drive)
             && !self.crashed
             && !self.pause_open
             && !self.info_open
@@ -6093,12 +6142,16 @@ impl Game {
             }
             KeyCode::KeyR if self.arcade || self.crashed => self.respawn_here(),
             KeyCode::KeyR => self.arcade_only(t!("game.respawning_in_flight")),
-            // On foot the weapons have X (next) and Z (reload); F (fire) and
+            // On foot the weapons have X (next) and Z (reload); E (fire) and
             // Q (aim) are held keys, read by the weapons each step, and must
-            // not reach the aircraft's flaps.
+            // not reach the aircraft's controls.
             KeyCode::KeyX if self.mode == Mode::Walk => self.cycle_weapon(true),
             KeyCode::KeyZ if self.mode == Mode::Walk => self.reload_weapon(),
-            KeyCode::KeyF | KeyCode::KeyQ if self.mode == Mode::Walk => {}
+            KeyCode::KeyE | KeyCode::KeyQ if self.mode == Mode::Walk => {}
+            // F gets in and out of a car (and boards an aircraft) on the ground.
+            KeyCode::KeyF if self.mode.ground() => self.interact(),
+            // K switches between on foot and a car at once, with no car to find.
+            KeyCode::KeyK if self.mode.ground() => self.quick_car(),
             KeyCode::F7 if self.mode == Mode::Fly && !self.crashed => self.bail_out(),
             KeyCode::F7 if self.mode == Mode::Drive => self.leave_car(),
             KeyCode::KeyB if self.mode == Mode::Drive => self.honk(),
@@ -6109,7 +6162,10 @@ impl Game {
             KeyCode::KeyF if !self.crashed => self.plane.set_flaps(1),
             KeyCode::KeyV if self.mode.ground() || self.mode == Mode::Fall => self.toggle_ground_view(),
             KeyCode::KeyV if !self.crashed => self.plane.set_flaps(-1),
-            KeyCode::KeyE if self.mode != Mode::Menu => self.interact(),
+            // In flight E is the right rudder: it only climbs out once the
+            // aircraft is on the ground. Bailing out in the air is F7, so a
+            // rudder kick never throws the pilot out.
+            KeyCode::KeyE if self.mode == Mode::Fly && !self.crashed && exit_aircraft_allowed(self.plane.on_ground, self.plane.vel.length()) => self.exit_aircraft(),
             KeyCode::KeyL if !self.crashed => self.plane.toggle_gear(),
             KeyCode::Slash if !self.crashed => self.plane.toggle_speedbrake(),
             KeyCode::Digit6 if !self.crashed && self.model.pieces.iter().any(|p| p.anim.uses(airframe::Input::Canopy)) => {
@@ -7106,6 +7162,10 @@ impl Game {
                 if self.car_bailout_finished || self.real > 60.0 {
                     self.quit = true;
                 }
+            } else if let Some(t0) = self.quick_car_at {
+                if (self.quick_car_step >= 3 && self.real > t0 + 4.0) || self.real > 60.0 {
+                    self.quit = true;
+                }
             } else if self.arms.script.is_some() {
                 if self.firefight_done() || self.real > 150.0 {
                     self.quit = true;
@@ -7262,6 +7322,28 @@ impl Game {
                 v.vel = v.forward() * 12.0;
             }
             self.leave_car();
+        }
+        // --quick-car: K three times, a second and a half apart: into a fresh
+        // car, back on foot, then into the same car again.
+        if let Some(t0) = self.quick_car_at {
+            if !still_loading && self.quick_car_step < 3 && self.real >= t0 + self.quick_car_step as f64 * 1.5 {
+                let left_at = self.last_car.as_ref().map(|v| v.pos);
+                self.quick_car();
+                let mode = match self.mode {
+                    Mode::Drive => "driving",
+                    Mode::Walk => "on foot",
+                    _ => "neither",
+                };
+                let same = left_at.is_some_and(|p| self.vehicle.as_ref().is_some_and(|v| (v.pos - p).length() < 0.5));
+                let what = match (self.quick_car_step, self.mode) {
+                    (0, Mode::Drive) => "into a fresh car",
+                    (1, Mode::Walk) => "back on foot",
+                    (2, Mode::Drive) if same => "back into the same car",
+                    _ => "unexpected",
+                };
+                println!("quick car {}: {what} ({mode})", self.quick_car_step + 1);
+                self.quick_car_step += 1;
+            }
         }
         if self.car_bailout_done && !self.car_bailout_finished && self.mode == Mode::Walk && self.character.car_bailout.is_none() {
             self.car_bailout_finished = true;
@@ -7824,21 +7906,39 @@ impl Game {
             // Behind the car, or over the bonnet in the near view. The mouse
             // looks around, and the view eases back behind the car when the
             // mouse is still.
-            let (car_pos, car_yaw) = self.vehicle.as_ref().map_or((self.character.pos, self.character.yaw), |v| (v.pos, v.yaw));
+            let (car_pos, car_yaw, car_vel) = self.vehicle.as_ref().map_or((self.character.pos, self.character.yaw, DVec3::ZERO), |v| (v.pos, v.yaw, v.vel));
             let dt = dt_real;
             let look_x = (self.foot_key_down("look_right") as i32 - self.foot_key_down("look_left") as i32) as f64;
             let look_y = (self.foot_key_down("look_down") as i32 - self.foot_key_down("look_up") as i32) as f64;
+            if look_x != 0.0 || look_y != 0.0 || self.drag {
+                self.look_idle = 0.0;
+            }
+            self.look_idle += dt;
             self.cam_yaw = (self.cam_yaw + look_x * 1.6 * dt).rem_euclid(std::f64::consts::TAU);
             self.cam_pitch = (self.cam_pitch + look_y * 1.1 * dt).clamp(-0.9, 0.8);
-            if look_x == 0.0 && look_y == 0.0 && !self.drag {
-                self.cam_yaw = follow_angle(self.cam_yaw, car_yaw, 2.5, dt).rem_euclid(std::f64::consts::TAU);
-                self.cam_pitch *= 1.0 - (dt * 1.5).min(1.0);
-            }
             let up = car_pos.normalize();
             let (east, north, _) = geo::enu(car_pos);
+            let flat_vel = car_vel - up * car_vel.dot(up);
+            let speed = flat_vel.length();
+            // As in GTA: the mouse looks round freely, and a second after it
+            // is let go the view swings back behind the car, quicker the
+            // faster it goes. Driving on, the view leans toward the way the
+            // car is actually travelling, so a drift is seen side-on; in
+            // reverse it keeps looking ahead.
+            if self.look_idle > 1.0 && speed > 1.5 {
+                let heading = east * car_yaw.sin() + north * car_yaw.cos();
+                let travel = if flat_vel.dot(heading) > 0.0 { flat_vel.dot(east).atan2(flat_vel.dot(north)) } else { car_yaw };
+                let target_yaw = car_yaw + angle_diff(travel, car_yaw) * 0.6;
+                let rate = 1.2 + (speed / 10.0).min(2.5) * ((self.look_idle - 1.0) * 2.0).min(1.0);
+                self.cam_yaw = follow_angle(self.cam_yaw, target_yaw, rate, dt).rem_euclid(std::f64::consts::TAU);
+                self.cam_pitch *= 1.0 - (dt * 1.2).min(1.0);
+            }
             let bearing = self.cam_yaw;
             let ahead = east * bearing.sin() + north * bearing.cos();
             let target = car_pos + up * 1.1;
+            // Speed pulls the camera back and widens the view a little.
+            let pace = (speed / 35.0).clamp(0.0, 1.0);
+            fov = (60.0 + 10.0 * pace as f32).to_radians();
             match car_view(self.ground_first_person) {
                 CarView::Hood => {
                     // At the windscreen, just above the bonnet.
@@ -7848,11 +7948,16 @@ impl Game {
                     upv = up;
                 }
                 CarView::Chase => {
-                    // Behind and above, pulled in when a wall or the ground is
-                    // in the way.
+                    // Behind and above on an orbit the mouse turns and tilts,
+                    // pulled in when a wall or the ground is in the way.
+                    // (positive: the camera above the car, looking down at it)
+                    let pitch = (0.24 - self.cam_pitch * 0.8).clamp(-0.25, 1.1);
+                    let back = 6.5 + 2.5 * pace;
+                    let orbit = ahead * pitch.cos() - up * pitch.sin();
                     let mut chosen = None;
-                    for d in [7.5, 6.2, 5.0, 3.8, 2.6, 1.5] {
-                        let p = target - ahead * d + up * (1.2 + 0.55 * (d / 7.5));
+                    for k in [1.0, 0.83, 0.67, 0.5, 0.35, 0.2] {
+                        let d = back * k;
+                        let p = target - orbit * d + up * 0.3 * k;
                         let (la, lo, alt) = geo::pos_to_lla(p);
                         if self.world.ground(la, lo).is_some_and(|g| alt < g.h + 0.5) {
                             continue;
@@ -7887,9 +7992,9 @@ impl Game {
             // With a weapon in hand it is the other way round: the mouse turns
             // the view and the body follows it (firefight.rs).
             let shooter = self.shooter_mode();
-            if !shooter && !padui::active() && look_x == 0.0 && look_y == 0.0 && !self.drag {
-                self.cam_yaw = follow_angle(self.cam_yaw, c.yaw, 6.0, dt).rem_euclid(std::f64::consts::TAU);
-            }
+            // (As in GTA, on foot the camera stays where the mouse leaves it:
+            // the body turns to walk the way it points, see `unarmed_controls`.)
+            let _ = (shooter, look_x, look_y);
             let up = c.pos.normalize();
             let (east, north, _) = geo::enu(c.pos);
             let bearing = self.cam_yaw;
@@ -7933,13 +8038,16 @@ impl Game {
                 self.arms.aim_from = cam;
                 self.arms.aim_dir = dir;
             } else {
-                // Over the right shoulder, far enough back to see the ground
-                // ahead; pulled in when a wall or the ground is in the way.
+                // Over the right shoulder on an orbit the mouse turns and
+                // tilts, far enough back to see the ground ahead; pulled in
+                // when a wall or the ground is in the way.
                 let right = up.cross(ahead).normalize_or_zero();
                 let target = eye;
+                let pitch = (self.cam_pitch - 0.12).clamp(-1.1, 0.9);
+                let look = (ahead * pitch.cos() + up * pitch.sin()).normalize_or_zero();
                 let mut chosen = None;
                 for d in [4.2, 3.4, 2.6, 1.9, 1.2, 0.7] {
-                    let p = target - ahead * d + up * 0.55 + right * 0.45;
+                    let p = target - look * d + up * 0.35 + right * 0.45;
                     let (la, lo, alt) = geo::pos_to_lla(p);
                     if self.world.ground(la, lo).is_some_and(|g| alt < g.h + 0.5) {
                         continue;
@@ -9212,8 +9320,37 @@ impl Game {
         use egui::{Align2, Color32, RichText};
         self.arms_hud(ctx);
         let (fill, value) = health_bar(self.character.health);
+        // The switch keys, in the corner: which key takes the player to which
+        // way of getting about, as bound in the context they are in now.
+        let switch_rows: Vec<(String, &'static str)> = match self.mode {
+            Mode::Walk | Mode::Drive => {
+                let kind = if self.mode == Mode::Drive { bind::Context::Car } else { bind::Context::Foot };
+                let key = |id: &str| bind::action_in(kind, id).and_then(|a| self.binds.key_of(kind, a)).map(bind::key_name).unwrap_or_else(|| "—".to_string());
+                if self.mode == Mode::Drive {
+                    vec![(key("quick_car"), t!("ground.switch_to_foot")), (key("car_enter_exit"), t!("ground.leave_car"))]
+                } else {
+                    vec![(key("quick_car"), t!("ground.switch_to_car")), (key("interact"), t!("ground.switch_nearby"))]
+                }
+            }
+            _ => Vec::new(),
+        };
+        let drive_readout = (self.mode == Mode::Drive).then(|| self.vehicle.as_ref().map_or((0.0, 1), |v| (v.speed(), v.gear)));
         egui::Area::new(egui::Id::unique("ground hud")).anchor(Align2::RIGHT_BOTTOM, [-24.0, -40.0]).interactable(false).show(ctx, |ui| {
             self.arms_panel(ui);
+            if let Some((speed, gear)) = drive_readout {
+                egui::Frame::new().fill(Color32::from_black_alpha(150)).corner_radius(menu::R_WIDGET).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+                    ui.set_width(240.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(drive_speed_text(speed)).font(menu::bold(34.0)).color(Color32::WHITE));
+                        ui.label(RichText::new(t!("ground.kmh")).font(menu::caption()).color(menu::DIM));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new(drive_gear_text(gear)).font(menu::bold(22.0)).color(menu::ACCENT));
+                            ui.label(RichText::new(t!("ground.gear")).font(menu::caption()).color(menu::DIM));
+                        });
+                    });
+                });
+                ui.add_space(6.0);
+            }
             egui::Frame::new().fill(Color32::from_black_alpha(150)).corner_radius(menu::R_WIDGET).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
                 ui.set_width(240.0);
                 ui.horizontal(|ui| {
@@ -9237,6 +9374,16 @@ impl Game {
                     t!("ground.third_person")
                 };
                 ui.label(RichText::new(view).font(menu::caption()).color(menu::DIM));
+                if !switch_rows.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(t!("ground.switch_title")).font(menu::caption()).color(menu::DIM));
+                    for (key, what) in &switch_rows {
+                        ui.horizontal(|ui| {
+                            ui.add_sized([44.0, 18.0], egui::Label::new(RichText::new(key.as_str()).font(menu::semibold(13.0)).color(menu::ACCENT)));
+                            ui.label(RichText::new(*what).font(menu::caption()).color(Color32::WHITE));
+                        });
+                    }
+                }
                 if self.crowd_wanted > 0.1 {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(t!("ground.wanted")).font(menu::caption()).color(menu::DIM));
@@ -9323,22 +9470,6 @@ impl Game {
                     self.pad_jump = true;
                 }
             }
-        }
-        if self.mode == Mode::Drive {
-            let (speed, gear) = self.vehicle.as_ref().map_or((0.0, 1), |v| (v.speed(), v.gear));
-            egui::Area::new(egui::Id::unique("car hud")).anchor(Align2::RIGHT_BOTTOM, [-24.0, -132.0]).interactable(false).show(ctx, |ui| {
-                egui::Frame::new().fill(Color32::from_black_alpha(150)).corner_radius(menu::R_WIDGET).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
-                    ui.set_width(240.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(drive_speed_text(speed)).font(menu::bold(34.0)).color(Color32::WHITE));
-                        ui.label(RichText::new(t!("ground.kmh")).font(menu::caption()).color(menu::DIM));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(drive_gear_text(gear)).font(menu::bold(22.0)).color(menu::ACCENT));
-                            ui.label(RichText::new(t!("ground.gear")).font(menu::caption()).color(menu::DIM));
-                        });
-                    });
-                });
-            });
         }
         if self.mode == Mode::Drive {
             // What drives the car, for the device in hand: keys or pad buttons.
@@ -9428,7 +9559,7 @@ impl Game {
             let key_label = bind::action_in(ctx_kind, act_id)
                 .and_then(|a| self.binds.key_of(ctx_kind, a))
                 .map(bind::key_name)
-                .unwrap_or_else(|| "E".to_string());
+                .unwrap_or_else(|| "F".to_string());
             egui::Area::new(egui::Id::unique("ground prompt")).anchor(Align2::CENTER_BOTTOM, [0.0, -100.0]).interactable(false).show(ctx, |ui| {
                 egui::Frame::new().fill(Color32::from_black_alpha(140)).corner_radius(menu::R_WIDGET).inner_margin(egui::Margin::symmetric(10, 5)).show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -10363,6 +10494,33 @@ struct App {
     frame_pacer: frame_pacer::FramePacer,
 }
 
+impl App {
+    /// One frame, when the pacer says one is due; quits when the game asks to.
+    fn draw_frame(&mut self) {
+        let Some(g) = self.game.as_mut() else { return };
+        // The OS can also request redraws before our frame deadline.
+        let now = Instant::now();
+        if self.frame_pacer.control_flow(now, g.gfx.fps_cap) != ControlFlow::Poll {
+            return;
+        }
+        self.frame_pacer.frame_started(now);
+        g.frame();
+        if g.frame == 1 {
+            progress::step("ready");
+        }
+        if g.quit {
+            g.save_now();
+            g.keep_settings(true);
+            if !std::env::args().any(|a| a == "--headless" || a == "--shot" || a == "--record" || a == "--bench") { g.src.google.save(); }
+            // Worker threads may be mid-download, so the process just
+            // exits; but the GPU device is torn down first: exiting
+            // under the driver's shader compiler threads can crash it.
+            self.game = None;
+            std::process::exit(0);
+        }
+    }
+}
+
 impl ApplicationHandler for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.game.is_some() {
@@ -10370,7 +10528,13 @@ impl ApplicationHandler for App {
         }
         progress::step("window");
         let title = if self.args.bench.is_some() { "GTW: graphics test" } else { "GTW" };
-        let attrs = Window::default_attributes().with_title(title).with_inner_size(winit::dpi::PhysicalSize::new(self.args.size.0, self.args.size.1));
+        // A headless run (tests, scripted checks) never shows its window or
+        // takes the keyboard focus from whatever the user is doing.
+        let attrs = Window::default_attributes()
+            .with_title(title)
+            .with_inner_size(winit::dpi::PhysicalSize::new(self.args.size.0, self.args.size.1))
+            .with_visible(!self.args.headless)
+            .with_active(!self.args.headless);
         let window = Arc::new(el.create_window(attrs).expect("window"));
         match Game::new(window, &self.args) {
             Ok(g) => self.game = Some(g),
@@ -10396,6 +10560,9 @@ impl ApplicationHandler for App {
             g.cam_yaw += delta.0 * 0.005 * k * sx;
             g.cam_pitch = (g.cam_pitch + delta.1 * 0.004 * k * sy).clamp(-1.2, 1.4);
             g.pad_aim = false;
+            if delta.0.abs() + delta.1.abs() > 0.5 {
+                g.look_idle = 0.0;
+            }
         }
     }
 
@@ -10432,28 +10599,7 @@ impl ApplicationHandler for App {
                 std::process::exit(0);
             }
             WindowEvent::Resized(s) => g.r.resize(s.width, s.height),
-            WindowEvent::RedrawRequested => {
-                // The OS can also request redraws before our frame deadline.
-                let now = Instant::now();
-                if self.frame_pacer.control_flow(now, g.gfx.fps_cap) != ControlFlow::Poll {
-                    return;
-                }
-                self.frame_pacer.frame_started(now);
-                g.frame();
-                if g.frame == 1 {
-                    progress::step("ready");
-                }
-                if g.quit {
-                    g.save_now();
-                    g.keep_settings(true);
-                    if !std::env::args().any(|a| a == "--headless" || a == "--shot" || a == "--record" || a == "--bench") { g.src.google.save(); }
-                    // Worker threads may be mid-download, so the process just
-                    // exits; but the GPU device is torn down first: exiting
-                    // under the driver's shader compiler threads can crash it.
-                    self.game = None;
-                    std::process::exit(0);
-                }
-            }
+            WindowEvent::RedrawRequested => self.draw_frame(),
             WindowEvent::Focused(false) => {
                 g.release_mouse_capture();
                 g.cancel_cockpit_input();
@@ -10647,14 +10793,20 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let headless = self.args.headless;
         if let Some(g) = &mut self.game {
             // Answer tool calls even when redraws are delayed; screenshots wait for a frame.
             g.pump_mcp();
             let flow = self.frame_pacer.control_flow(Instant::now(), g.gfx.fps_cap);
-            if flow == ControlFlow::Poll {
+            if flow == ControlFlow::Poll && !headless {
                 g.window.request_redraw();
             }
             event_loop.set_control_flow(flow);
+        }
+        // A headless run's window is never shown, and Windows sends no paint
+        // messages to a hidden window: its frames are drawn from the loop.
+        if headless {
+            self.draw_frame();
         }
     }
 }

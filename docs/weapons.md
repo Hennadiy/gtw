@@ -17,7 +17,7 @@ sound, drawing and the HUD.
 | Action | Keyboard | Mouse | Gamepad |
 | --- | --- | --- | --- |
 | Next weapon (unarmed → rifle → launcher) | `X` | wheel | `X` |
-| Fire | `F` | left button | `RT` |
+| Fire | `E` | left button | `RT` |
 | Aim (hold) | `Q` | right button | `LT` |
 | Reload | `Z` | | `B` |
 

@@ -1087,25 +1087,21 @@ pub(crate) fn ground_mask(vt: &VecTile, ox: f64, oy: f64, scale: f64, tile_m: f6
         let px: Vec<[f32; 2]> = l.pts.iter().map(|p| [p[0] - ox as f32, p[1] - oy as f32]).collect();
         thick_line(&px, k as f32, (l.width * 0.5 + 1.0) / px_m, MASK, |i| out[i * 4 + 2] = class);
     }
-    // Road surface: no grass, crops or rock relief under the road ribbons.
-    for r in &vt.roads {
+    // Road surface: no grass, crops or rock relief under the road ribbons,
+    // and the near terrain sinks a little there (terrain.wgsl ROAD_SINK).
+    // The stamp covers the drawn ribbon (carriageway and sidewalk) less a
+    // short inset: past the ribbon's edge the sunken ground would show as a
+    // trench along the road.
+    let urban = vt.buildings.len() > 150;
+    // The roads' own lines, bends rounded as `roads::build` lays them.
+    let ways = crate::roads::way_points(vt, (tile_m / (scale * vt.extent as f64)) as f32);
+    for (r, way) in vt.roads.iter().zip(&ways) {
         if r.brunnel != 0 {
             continue;
         }
-        let w_m = match r.class {
-            RC_MOTORWAY => 13.0,
-            RC_TRUNK => 11.0,
-            RC_PRIMARY => 9.0,
-            RC_SECONDARY => 8.0,
-            RC_TERTIARY => 7.0,
-            RC_MINOR => 6.0,
-            RC_SERVICE => 4.0,
-            RC_RAIL => 4.0,
-            RC_TRACK => 3.0,
-            _ => 2.0,
-        };
-        let hw = (w_m * 0.5 + 0.5) / px_m;
-        for s in r.pts.windows(2) {
+        let half_m = if r.class == RC_RAIL { 2.0 } else { crate::roads::ribbon_half_width(r, urban) };
+        let hw = (half_m - 0.4).max(1.0) / px_m;
+        for s in way.windows(2) {
             let (a, b) = (to_px(&s[0]), to_px(&s[1]));
             let (x0, x1) = ((a[0].min(b[0]) - hw).floor().max(0.0) as i64, (a[0].max(b[0]) + hw).ceil().min(MASK as f32) as i64);
             let (y0, y1) = ((a[1].min(b[1]) - hw).floor().max(0.0) as i64, (a[1].max(b[1]) + hw).ceil().min(MASK as f32) as i64);

@@ -60,6 +60,18 @@ fn crumple_body(p: vec3f, amt: f32) -> vec3f {
 }
 
 @fragment fn fs(in: VOut) -> GOut {
+  // A crowd figure fading in or out (ext.w = 2, ext.x > 0.5, see
+  // world.rs `pedestrian_instances`): only the pixels whose screen-door
+  // value falls in [lo, hi) are drawn, so a far body and a near one
+  // cross-fade without both showing, and nobody pops in. TAA smooths the
+  // pattern into a fade.
+  if (in.ext.w > 1.5 && in.ext.x > 0.5) {
+    let v = in.ext.x - 1.0;
+    let lo = floor(v) / 255.0;
+    let hi = fract(v) / 0.998;
+    let n = fract(52.9829189 * fract(dot(floor(in.clip.xy), vec2f(0.06711056, 0.00583715))));
+    if (n < lo || n >= hi) { discard; }
+  }
   // Street traffic (ext.w = 1) gives way to the 3D tiles (tiles3d.rs).
   if (in.tint.a < 0.5 && in.ext.w > 0.5 && in.ext.w < 1.5 && photo_hides(in.P, in.clip.xy)) { discard; }
   var N = in.N;

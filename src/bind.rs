@@ -215,12 +215,15 @@ pub const FOOT_ACTIONS: &[Action] = &[
     act("look_right", KeyCode::ArrowRight),
     act("sprint", KeyCode::ShiftLeft),
     act("jump", KeyCode::Space),
-    act("interact", KeyCode::KeyE),
+    // F gets in and out of cars, as in most open-world games; the left mouse
+    // button fires, with E as its keyboard key.
+    act("interact", KeyCode::KeyF),
     act("first_person", KeyCode::KeyV),
-    act("fire", KeyCode::KeyF),
+    act("fire", KeyCode::KeyE),
     act("aim", KeyCode::KeyQ),
     act("weapon_next", KeyCode::KeyX),
     act("reload", KeyCode::KeyZ),
+    act("quick_car", KeyCode::KeyK),
 ];
 
 /// In a car: throttle, brake, steering, the handbrake, getting out and bailing
@@ -232,10 +235,11 @@ pub const CAR_ACTIONS: &[Action] = &[
     act("car_steer_left", KeyCode::KeyA),
     act("car_steer_right", KeyCode::KeyD),
     act("car_handbrake", KeyCode::ShiftLeft),
-    act("car_enter_exit", KeyCode::KeyE),
+    act("car_enter_exit", KeyCode::KeyF),
     act("bailout", KeyCode::F7),
     act("car_horn", KeyCode::KeyB),
     act("car_lights", KeyCode::KeyL),
+    act("quick_car", KeyCode::KeyK),
 ];
 
 /// Actions available in every context (camera, HUD, pause, screenshots…).
