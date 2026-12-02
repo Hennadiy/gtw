@@ -811,14 +811,14 @@ fn nearest_crossing(p: &Path, s: f32, reach: f32) -> Option<f32> {
 
 /// Is the zebra at `s` clear of moving traffic? Cars are approached from both
 /// sides, so the check is a radius around the crossing rather than a lane.
-fn crossing_clear(net: &RoadNet, path: &Path, s: f32, cars: &[Car], up: Vec3) -> bool {
+/// `car_poses[i]` is `cars::drawn` of `cars[i]`, worked out once per step.
+fn crossing_clear(path: &Path, s: f32, cars: &[Car], car_poses: &[(Vec3, Vec3)]) -> bool {
     let (c, _) = path.sample(s);
     let reach = path.drive_half + 7.0;
-    for car in cars {
+    for (car, &(pos, _)) in cars.iter().zip(car_poses) {
         if car.v < 1.0 || !car.out {
             continue;
         }
-        let (pos, _) = cars::drawn(net, car, up);
         if (pos - c).length() < reach + cars::CAR_LEN[car.model as usize] * 0.5 {
             return false;
         }
@@ -972,6 +972,9 @@ pub fn step(net: &RoadNet, peds: &mut Vec<Ped>, dt: f32, up: Vec3, cars: &[Car],
         poses.push(pose(net, p, up).map(|q| q.pos));
     }
     let meta: Vec<(bool, u32, bool)> = peds.iter().map(|p| (p.state == State::Dead, p.seed, p.cross.is_some())).collect();
+    // The cars do not move during this step, so every walker shares one pose
+    // per car (worked out per walker, this was most of the crowd's frame time).
+    let car_poses: Vec<(Vec3, Vec3)> = cars.iter().map(|c| cars::drawn(net, c, up)).collect();
     // Avoidance and movement. Neighbours are read from the previous pose: one
     // pass, no iteration order jitter.
     for (i, p) in peds.iter_mut().enumerate() {
@@ -1046,11 +1049,10 @@ pub fn step(net: &RoadNet, peds: &mut Vec<Ped>, dt: f32, up: Vec3, cars: &[Car],
         }
         // A speeding car close by: startle and run, rather than wait to be hit.
         if p.state == State::Walk || p.state == State::Run || p.state == State::Idle {
-            for car in cars {
+            for (car, &(cp, cd)) in cars.iter().zip(&car_poses) {
                 if car.v < 8.0 || !car.out {
                     continue;
                 }
-                let (cp, cd) = cars::drawn(net, car, up);
                 let d = (cp - me).length();
                 if d < 8.0 {
                     let toward = (me - cp).dot(cd);
@@ -1239,7 +1241,7 @@ pub fn step(net: &RoadNet, peds: &mut Vec<Ped>, dt: f32, up: Vec3, cars: &[Car],
         // A crossing waits at the kerb for a gap in the traffic.
         if p.cross.is_none() && p.cross_cd <= 0.0 && !p.walk && matches!(p.state, State::Walk | State::Run | State::Flee | State::Help) {
             if let Some(cs) = nearest_crossing(path, p.s, 0.9) {
-                if !crossing_clear(net, path, cs, cars, up) {
+                if !crossing_clear(path, cs, cars, &car_poses) {
                     speed = 0.0;
                     p.s = cs;
                 } else if hash(p.seed, tick) < 0.55 {
@@ -1298,7 +1300,7 @@ pub fn step(net: &RoadNet, peds: &mut Vec<Ped>, dt: f32, up: Vec3, cars: &[Car],
             if p.cross.is_none() && matches!(p.state, State::Walk | State::Run | State::Flee | State::Help) {
                 if let Some(cs) = nearest_crossing(path, p.s, 0.8) {
                     if (before < cs && p.s >= cs) || (before > cs && p.s <= cs) {
-                        if crossing_clear(net, path, cs, cars, up) && hash(p.seed, tick ^ 5) < 0.6 {
+                        if crossing_clear(path, cs, cars, &car_poses) && hash(p.seed, tick ^ 5) < 0.6 {
                             p.s = cs;
                             p.speed = 0.0;
                             p.cross = Some(Crossing { from: p.side, to: -p.side, t: 0.0, dur: (2.0 * path.drive_half / 1.25).max(1.2) });
@@ -1402,11 +1404,10 @@ pub fn step(net: &RoadNet, peds: &mut Vec<Ped>, dt: f32, up: Vec3, cars: &[Car],
             }
         }
         // Moving traffic: a real hit knocks down, hurts and can kill.
-        for car in cars {
+        for (car, &(cp, cd)) in cars.iter().zip(&car_poses) {
             if car.v < 1.0 || !car.out {
                 continue;
             }
-            let (cp, cd) = cars::drawn(net, car, up);
             let d = (cp - me).length();
             if d > 8.0 {
                 continue;
