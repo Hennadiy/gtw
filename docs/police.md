@@ -34,7 +34,8 @@ the stars straight away.
 | Someone hurt by the player (seen) | 0.4 | 1 |
 | Someone killed by the player (seen) | 0.8 | 1 |
 | A witness report | 0.3 | 1 |
-| A car set alight | 0.5 | 1 |
+| A car set alight (always reported) | 0.5 | 1 |
+| A car with its driver in it shot at (the driver runs and reports it) | 0.35 | 1 |
 | An explosion | 0.4 | 1 |
 | Ramming a police car | 0.3 | 1 |
 | Shooting an officer or a police car | 0.45 | 2 |
@@ -42,7 +43,9 @@ the stars straight away.
 | Destroying a police car | 0.8 | 3 |
 
 The crowd's existing reports feed it: impacts, deaths and witnesses
-(`handle_crowd_events`), gunfire, arson and explosions (`firefight.rs`). The
+(`handle_crowd_events`), gunfire, arson, shooting at an occupied car and
+explosions (`firefight.rs`). Punching someone is an assault through the same
+crowd path as a shot. The
 old 30-second decay of the crowd's wanted value is gone.
 
 **Losing them.** While any police car (120 m) or officer (85 m) can see the

@@ -198,6 +198,9 @@ pub struct Car {
     /// Seconds spent waiting at a junction's line: the longer, the sooner
     /// it goes (first come, first served).
     queue: f32,
+    /// The driver got out and ran (shot at): the car stands where it
+    /// stopped, with nobody to drive it on.
+    pub abandoned: bool,
 }
 
 /// The next road, chosen ahead: switch to `path` at distance `s` (moving
@@ -363,6 +366,7 @@ fn blank(vmul: f32, rank: f32) -> Car {
         nudge: 0.0,
         honk: 0.0,
         queue: 0.0,
+        abandoned: false,
     }
 }
 
@@ -1147,7 +1151,7 @@ pub fn step(net: &RoadNet, cars: &mut Vec<Car>, inp: &StepIn) -> StepOut {
                 }
             }
         }
-        let held = c.yield_t > 0.0;
+        let held = c.yield_t > 0.0 || c.abandoned;
         if held {
             target = 0.0;
         }
@@ -1155,7 +1159,7 @@ pub fn step(net: &RoadNet, cars: &mut Vec<Car>, inp: &StepIn) -> StepOut {
         // the end; for the player standing in its way, it sounds the horn.
         if c.v < 0.4 && (crossing || for_player) && !held {
             c.wait += dt;
-        } else if c.v < 0.4 && for_player {
+        } else if c.v < 0.4 && for_player && !c.abandoned {
             c.wait += dt;
         } else {
             c.wait = (c.wait - dt * 2.0).max(0.0);

@@ -99,6 +99,13 @@ tiles:
 - a car approaching at more than 8 m/s: someone close and in its path starts to
   flee.
 
+A traffic car that comes under fire stops for good, and its driver gets out
+and runs (`World::traffic_driver_flees`, `pedestrians::escapee`): a fleeing
+person starts at the door on the side away from the shooter and runs along
+the road away from them, angling onto the pavement as a knocked-down walker
+returns to it. Parked cars have nobody in them. An abandoned car taken off
+the road out of view comes back as an ordinary car with a driver.
+
 The aircraft's ground blasts and the player's ground weapons call
 `World::crowd_gunfire`. The ground weapons hit people through
 `World::crowd_ray`/`crowd_shoot` and blasts through `World::crowd_blast`, all on
@@ -155,7 +162,12 @@ crowd is ambient. Crimes the crowd sees raise the wanted stars (see
   time-of-day curve, and a 100+ pedestrian LOD/frame-budget check;
   `nobody_jumps_at_a_junction_a_dead_end_or_when_fleeing` walks a crowd round
   an L-shaped corner with gunfire for 80 s and fails on any jump over 0.6 m
-  in a frame (it fails with an 11.8 m jump without the fix).
+  in a frame (it fails with an 11.8 m jump without the fix), and
+  `a_driver_escapes_from_the_door_onto_the_pavement_and_away` checks an
+  escaping driver.
+- `world::tests::the_night_thins_the_crowd_only_where_nobody_is_looking` and
+  `a_car_under_fire_stops_for_good_and_its_driver_runs` cover thinning out of
+  view and the abandoned car.
 - `cargo test world::tests::a_crowd` and the `pedestrian` world tests cover
   spawn/despawn at streaming distance, finite near/far instances, and a driven
   car hurting a pedestrian.

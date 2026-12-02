@@ -577,6 +577,65 @@ pub fn spawn(net: &RoadNet, tile_seed: u32) -> Vec<Ped> {
     }
     out
 }
+/// A driver who jumps out of a traffic car that is being shot at. They
+/// start at the car's door (`door`, tile frame), on the pavement side of
+/// the car's road (`path`, at `s`) nearest to it, and flee along it away
+/// from `threat`. The shove back to their walking line is the same one a
+/// knocked-down walker uses, so they run diagonally from the door onto the
+/// pavement. `None` for a road the crowd cannot use.
+pub fn escapee(net: &RoadNet, path: u32, s: f32, door: Vec3, threat: Vec3, seed: u32, up: Vec3) -> Option<Ped> {
+    let p = net.paths.get(path as usize)?;
+    if p.len < 1.0 || !door.is_finite() || !threat.is_finite() || !s.is_finite() {
+        return None;
+    }
+    let s = s.clamp(0.0, p.len);
+    let (centre, raw) = p.sample(s);
+    let raw = raw.normalize_or_zero();
+    if raw == Vec3::ZERO {
+        return None;
+    }
+    // Away from whoever is shooting, along the road.
+    let fwd = (threat - door).dot(raw) <= 0.0;
+    let dir = if fwd { raw } else { -raw };
+    let right = dir.cross(up).normalize_or_zero();
+    let side: i8 = if (door - centre).dot(right) >= 0.0 { 1 } else { -1 };
+    let base = if p.walk { 0.0 } else { side as f32 * (p.drive_half + WALK_OFF) };
+    let gs = seed | 1;
+    let mut ped = Ped {
+        path,
+        walk: false,
+        s,
+        fwd,
+        side,
+        off: base,
+        state: State::Flee,
+        speed: FLEE_SPEED[0] + (FLEE_SPEED[1] - FLEE_SPEED[0]) * hash(gs, 9),
+        phase: 0.0,
+        seed: gs,
+        style: (hash(gs, 12) * crate::avatar::STYLES as f32) as u8,
+        scale: 0.90 + 0.17 * hash(gs, 13),
+        // Never thinned by the time of day: they were just seen getting out.
+        rank: 0.0,
+        health: 100.0,
+        cause: Cause::Unknown,
+        t: 0.0,
+        chatter: 0.5,
+        cross_cd: 6.0,
+        cross: None,
+        push: Vec3::ZERO,
+        push_v: Vec3::ZERO,
+        step_i: 0,
+        face: None,
+        called: false,
+        tumble: None,
+        shown: true,
+    };
+    let at = pose(net, &ped, up)?.pos;
+    ped.push = door - at;
+    ped.push -= up * ped.push.dot(up);
+    Some(ped)
+}
+
 /// Walk the other way along the same path, on the same pavement. The
 /// offset and side are measured to the right of the way someone walks, so
 /// both change sign with it; flipping only `fwd` would mirror them onto
@@ -2173,6 +2232,28 @@ mod tests {
         assert!(!p.fwd);
         let now = pose(&n, &p, up()).unwrap().pos;
         assert!((now - at).length() < 1e-4, "turning round moved them {:.2} m", (now - at).length());
+    }
+
+    #[test]
+    fn a_driver_escapes_from_the_door_onto_the_pavement_and_away() {
+        let n = net(vec![straight(300.0, false)]);
+        // The car on the carriageway at 150 m, its door 2 m off the
+        // centreline; the shooter behind it, back along the road.
+        let door = Vec3::new(150.0, 0.0, 2.0);
+        let threat = Vec3::new(130.0, 0.0, 6.0);
+        let p = escapee(&n, 0, 150.0, door, threat, 77, up()).expect("an escapee on a usable road");
+        assert_eq!(p.state, State::Flee);
+        assert!(p.fwd, "running away from the shooter, along +x");
+        let start = pose(&n, &p, up()).unwrap().pos;
+        assert!((start - door).length() < 0.05, "starts at the door: {start:?}");
+        let mut peds = vec![p];
+        for tick in 0..90 {
+            step(&n, &mut peds, 1.0 / 30.0, up(), &[], &[], None, &[], tick, Vec3::new(150.0, 0.0, 0.0));
+        }
+        let end = pose(&n, &peds[0], up()).unwrap().pos;
+        assert!(end.x > door.x + 6.0, "ran away along the road: {end:?}");
+        assert!(end.z.abs() > door.z.abs() + 1.0, "headed for the pavement: {end:?}");
+        assert!(peds[0].shown && peds[0].rank == 0.0, "never thinned away");
     }
 
     #[test]

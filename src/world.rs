@@ -1157,6 +1157,38 @@ impl World {
         }
     }
 
+    /// The driver of a moving traffic car that comes under fire gets out
+    /// and runs from `threat` (planet frame): the car stops for good where
+    /// it is, and a fleeing person joins the tile's crowd at the door on
+    /// the side away from the threat, through the crowd's usual path. Once
+    /// per car; parked cars have nobody in them. Returns where the driver
+    /// got out.
+    pub fn traffic_driver_flees(&mut self, body: &TrafficBody, threat: DVec3) -> Option<DVec3> {
+        if body.kind != TrafficKind::Moving || !threat.is_finite() {
+            return None;
+        }
+        let Some(BSlot::Ready(b)) = self.builds.get_mut(&body.tile) else { return None };
+        let car = b.cars.get_mut(body.index).filter(|c| c.model == body.model)?;
+        if car.abandoned {
+            return None;
+        }
+        car.abandoned = true;
+        let (path, s, seed) = (car.path, car.s, (car.s.to_bits() ^ car.path.wrapping_mul(2654435761)) | 1);
+        let up = body.pos.normalize();
+        let (e, n, _) = geo::enu(body.pos);
+        let fwd = e * body.yaw.sin() + n * body.yaw.cos();
+        let right = fwd.cross(up).normalize_or_zero();
+        let side = if (threat - body.pos).dot(right) > 0.0 { -1.0 } else { 1.0 };
+        let door = body.pos + right * (side * (body.half[0] + 0.55)) + fwd * 0.3;
+        let tile_up = b.center.normalize().as_vec3();
+        let ped = pedestrians::escapee(&b.net, path, s, (door - b.center).as_vec3(), (threat - b.center).as_vec3(), seed, tile_up);
+        if let (Some(ped), Some(peds)) = (ped, b.peds.as_mut()) {
+            peds.push(ped);
+        }
+        self.add_crowd_alarm(body.pos, pedestrians::AlarmKind::Gunfire, 1.0);
+        Some(door)
+    }
+
     /// Hit points a car has left against weapons.
     pub fn traffic_health(&self, body: &TrafficBody) -> Option<f32> {
         let Some(BSlot::Ready(b)) = self.builds.get(&body.tile) else { return None };
@@ -1600,6 +1632,11 @@ impl World {
                         continue;
                     }
                     cs[i].out = want;
+                    // Taken off the road out of sight, an abandoned car is
+                    // a fresh one with a driver when it next comes out.
+                    if !want {
+                        cs[i].abandoned = false;
+                    }
                 }
                 b.cars = cs;
             }
@@ -3791,6 +3828,80 @@ mod tests {
         assert!(test_car(&w).v < 0.2, "still holding through the short hold");
         run_traffic(&mut w, 5.0, None);
         assert!(test_car(&w).v > 5.5, "back to normal speed: {:.2}", test_car(&w).v);
+    }
+
+    #[test]
+    fn the_night_thins_the_crowd_only_where_nobody_is_looking() {
+        let mut w = traffic_world(0.0);
+        let id = w.test_traffic.unwrap();
+        {
+            let Some(BSlot::Ready(b)) = w.builds.get_mut(&id) else { panic!() };
+            let tup = b.center.normalize().as_vec3();
+            let mut peds: Vec<_> = (0..12)
+                .filter_map(|k| {
+                    let s = 30.0 + k as f32 * 6.0;
+                    let (c, d) = b.net.paths[0].sample(s);
+                    pedestrians::escapee(&b.net, 0, s, c + d.cross(tup).normalize() * 2.0, c - d * 10.0, k + 1, tup)
+                })
+                .collect();
+            assert!(!peds.is_empty(), "a crowd on the test road");
+            for p in &mut peds {
+                // Everyone ranked out at 3 a.m., but drawn now.
+                p.rank = 0.99;
+                p.shown = true;
+            }
+            b.peds = Some(peds);
+        }
+        let up = origin().normalize();
+        let focus = origin() + up.cross(east()) * 150.0;
+        let shown = |w: &World| {
+            let Some(BSlot::Ready(b)) = w.builds.get(&id) else { panic!() };
+            b.peds.as_ref().unwrap().iter().filter(|p| p.shown).count()
+        };
+        let all = shown(&w);
+        // The camera is right there and sees them: nobody blinks out.
+        w.view_cam = Some(focus);
+        for _ in 0..30 {
+            w.update_crowds(1.0 / 30.0, focus, 3.0, None);
+        }
+        assert_eq!(shown(&w), all, "nobody vanished in plain view");
+        // Once the camera is far off, the night takes them in.
+        w.view_cam = Some(focus + up.cross(east()) * 2000.0);
+        w.update_crowds(1.0 / 30.0, focus, 3.0, None);
+        assert_eq!(shown(&w), 0, "thinned out of sight");
+    }
+
+    #[test]
+    fn a_car_under_fire_stops_for_good_and_its_driver_runs() {
+        let mut w = traffic_world(9.0);
+        place_car(&mut w, -20.0);
+        let id = w.test_traffic.unwrap();
+        if let Some(BSlot::Ready(b)) = w.builds.get_mut(&id) {
+            b.peds = Some(Vec::new());
+        }
+        let mut bodies = Vec::new();
+        w.traffic_bodies_near(origin(), 60.0, &mut bodies);
+        let body = bodies.into_iter().find(|b| b.kind == TrafficKind::Moving).expect("the test car");
+        // Shot at from behind and to its left.
+        let shooter = body.pos - east() * 30.0 + body.pos.normalize().cross(east()) * 8.0;
+        let door = w.traffic_driver_flees(&body, shooter).expect("the driver gets out");
+        assert!((door - body.pos).length() < 2.5, "at the car's side: {:.2} m", (door - body.pos).length());
+        assert!(w.traffic_driver_flees(&body, shooter).is_none(), "only once per car");
+        {
+            let Some(BSlot::Ready(b)) = w.builds.get(&id) else { panic!() };
+            let peds = b.peds.as_ref().unwrap();
+            assert_eq!(peds.len(), 1, "one person ran");
+            assert_eq!(peds[0].state, pedestrians::State::Flee);
+            let at = b.center + pedestrians::pose(&b.net, &peds[0], b.center.normalize().as_vec3()).unwrap().pos.as_dvec3();
+            assert!((at - door).length() < 0.3, "from the door: {:.2} m", (at - door).length());
+        }
+        run_traffic(&mut w, 6.0, None);
+        assert!(test_car(&w).v < 0.1, "the abandoned car stopped: {:.2}", test_car(&w).v);
+        run_traffic(&mut w, 10.0, None);
+        assert!(test_car(&w).v < 0.1 && test_car(&w).abandoned, "and stays where it stopped");
+        // Parked cars have nobody in them.
+        let parked = TrafficBody { kind: TrafficKind::Parked, ..body };
+        assert!(w.traffic_driver_flees(&parked, shooter).is_none());
     }
 
     #[test]

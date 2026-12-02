@@ -106,9 +106,14 @@ nearby startle the crowd (`World::crowd_gunfire`).
 **Cars.** Shots stop on the same oriented boxes the player's body and car
 collide with (`World::traffic_bodies_near`), using each model's roof height.
 A car has 100 hit points against weapons, and a rifle round takes 7. Each hit
-throws sparks and sometimes glass, slows a moving car, and makes it brake. A
-car below 55 smokes from the bonnet. At 0 it catches fire: it leaves the
-traffic and becomes a burning `Wreck`. It goes up 3.5-6 s later, or sooner if
+throws sparks and sometimes glass, slows a moving car, and makes it brake. The
+first round into a moving car makes its driver get out and run
+(`World::traffic_driver_flees`): the car stops for good, a fleeing person
+leaves from the door away from the shooter, and the driver reports it
+(`Crime::ShootCar`, one star). A car below 55 smokes from the bonnet. At 0 it
+catches fire: its driver gets out first if still aboard, it leaves the
+traffic and becomes a burning `Wreck`, and that is always reported
+(`Crime::Arson`), whether or not anyone else is about. It goes up 3.5-6 s later, or sooner if
 it is shot again or caught in a blast. The player's own car, left standing,
 can be shot and destroyed the same way.
 
@@ -180,6 +185,7 @@ saved.
     save name;
   - `avatar::the_fists_guard_and_jab_with_alternate_hands`: the guard comes up,
     each jab drives its own fist out, the other stays;
+  - `world::a_car_under_fire_stops_for_good_and_its_driver_runs`;
   - `arms`: the ray against the ground, walls and car boxes, shots from
     inside a footprint or under a canopy, rate of fire and reloading,
     single-shot and empty behaviour, weapon switching, save clamping, spread,

@@ -28,8 +28,10 @@ pub enum Crime {
     Murder,
     /// A witness reported the player.
     Witness,
-    /// A car set alight or blown up where people are.
+    /// A car set alight or blown up.
     Arson,
+    /// A car with someone in it shot at: the driver runs and reports it.
+    ShootCar,
     /// An explosion where people are.
     Explosion,
     /// A police car run into.
@@ -51,6 +53,7 @@ impl Crime {
             Crime::Murder => (0.8, 1),
             Crime::Witness => (0.3, 1),
             Crime::Arson => (0.5, 1),
+            Crime::ShootCar => (0.35, 1),
             Crime::Explosion => (0.4, 1),
             Crime::RamPolice => (0.3, 1),
             Crime::ShootPolice => (0.45, 2),

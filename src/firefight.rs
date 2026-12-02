@@ -610,6 +610,13 @@ impl Game {
                 self.arms.stats.car_hits += 1;
                 let left = self.world.damage_traffic(&body, arms::CAR_BULLET, dir * 0.15);
                 self.glass_and_sparks(hit.pos, n, 1.0);
+                // Whoever is driving gets out and runs, and reports it.
+                if self.world.traffic_driver_flees(&body, from).is_some() {
+                    self.crime(crate::wanted::Crime::ShootCar, body.pos);
+                    if let Some(a) = &self.audio {
+                        a.event(audio::Event::Voice { kind: audio::VoiceKind::Scream, gain: gain * 0.9, pan });
+                    }
+                }
                 if left.is_some_and(|h| h <= 0.0) {
                     self.ignite_car(body, false);
                 }
@@ -694,7 +701,12 @@ impl Game {
     /// leaves the traffic and burns until it goes up. `now`: it goes up at
     /// once (a rocket, a blast right next to it).
     fn ignite_car(&mut self, body: TrafficBody, now: bool) -> Option<usize> {
-        if body.kind == TrafficKind::Wreck || !self.world.remove_traffic(&body) {
+        if body.kind == TrafficKind::Wreck {
+            return None;
+        }
+        // The driver of a moving car gets out first (unless already gone).
+        self.world.traffic_driver_flees(&body, self.character.pos);
+        if !self.world.remove_traffic(&body) {
             return None;
         }
         let fuse = if now { 0.0 } else { arms::CAR_FUSE.0 + (arms::CAR_FUSE.1 - arms::CAR_FUSE.0) * self.rng.f() as f64 };
@@ -704,9 +716,8 @@ impl Game {
             self.status = t!("arms.car_on_fire").into();
             self.status_until = self.real + 2.5;
         }
-        if self.world.crowd_level > 0.02 {
-            self.crime(crate::wanted::Crime::Arson, body.pos);
-        }
+        // A destroyed car is always reported: by its driver, or the street.
+        self.crime(crate::wanted::Crime::Arson, body.pos);
         Some(self.add_wreck(w))
     }
 
