@@ -36,6 +36,8 @@ const GC_WET = 5u;
 const GC_SAND = 6u;
 const GC_ROCK = 7u;
 const GC_PAVED = 8u;
+// How far the near terrain sinks under roads and paving (m).
+const ROAD_SINK = 0.35;
 const GC_PITCH = 9u;
 // Material layers (detail.wgsl).
 const L_GRASS = 0;
@@ -807,6 +809,16 @@ fn relief(P: vec3f, N: vec3f, uv: vec2f, sp: f32) -> f32 {
       let sp = max(d * TESS_K, T.offset.w / f32(TN));
       P += normalize(v.N) * relief(P, v.N, v.uv, sp) * fade;
     }
+  }
+  // Under a road the ground sits a little lower, so the terrain never shows
+  // through the asphalt drawn just above it (a crowned verge, a seam between
+  // DEM samples). Faded like the relief, so the block still meets the plain
+  // cells without a crack.
+  if (fade > 0.0) {
+    let mdim = vec2f(textureDimensions(t_mask, 0));
+    let mtx = vec2i(clamp(floor(v.uv * mdim), vec2f(0.0), mdim - 1.0));
+    let mcls = u32(round(textureLoad(t_mask, mtx, 0).b * 255.0)) & 15u;
+    if (mcls == GC_PAVED) { P -= normalize(v.N) * ROAD_SINK * fade; }
   }
   // The waves follow the finer spacing where the cells are split, back to
   // the plain cells' where the block must join them.

@@ -80,6 +80,8 @@ impl Path {
 
 /// Sidewalk band width outside the carriageway (metres), as in `cfg`.
 pub const SIDEWALK_W: f32 = 1.9;
+/// Height of a ground road's ribbon above the terrain under its centreline (m).
+const RIBBON_LIFT: f32 = 0.12;
 
 /// Overlapping ribbons closer in height than this are one street surface
 /// (the top one is what is drawn); further apart, they are separate levels.
@@ -361,6 +363,13 @@ pub fn carriageway(l: &RoadLine, urban: bool) -> f32 {
     cfg(l, urban).drive
 }
 
+/// Half the drawn ribbon's width (m): the carriageway and any sidewalk band,
+/// as `build` draws it.
+pub fn ribbon_half_width(l: &RoadLine, urban: bool) -> f32 {
+    let c = cfg(l, urban);
+    c.drive * 0.5 + if c.walk { SIDEWALK_W } else { 0.0 }
+}
+
 /// Countries that drive on the left, as rough boxes.
 fn drives_left(lat: f64, lon: f64) -> bool {
     let b = |la0: f64, la1: f64, lo0: f64, lo1: f64| lat >= la0 && lat <= la1 && lon >= lo0 && lon <= lo1;
@@ -441,8 +450,114 @@ pub fn near_keys(k: u64) -> [u64; 9] {
     out
 }
 
-fn bridge_pieces(vt: &VecTile) -> Vec<Vec<[f32; 2]>> {
-    vt.roads.iter().filter(|r| r.brunnel == 1 && r.class <= RC_RAIL && r.class != RC_PATH).flat_map(|r| clip(&r.pts, vt.extent)).collect()
+/// Every deck in a tile: the tagged bridges, and the spans of untagged roads
+/// that `build` lifts over water. Both kinds are followed when a crossing is
+/// walked end to end, so a tagged bridge that stops short of the far bank,
+/// or a river crossing cut at a tile border, is still one deck rather than
+/// two that each land in the water.
+fn bridge_pieces(vt: &VecTile, um: f32) -> Vec<Vec<[f32; 2]>> {
+    let mut out = Vec::new();
+    for r in vt.roads.iter().filter(|r| r.class <= RC_RAIL && r.class != RC_PATH) {
+        match r.brunnel {
+            1 => out.extend(clip(&r.pts, vt.extent)),
+            0 if r.class != RC_TRACK => {
+                for piece in clip(&r.pts, vt.extent) {
+                    out.extend(water_spans(piece, vt, um).into_iter().filter(|(_, wet)| *wet).map(|(span, _)| span));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Clearance under a deck over a road (m), and over a railway.
+const UNDER_ROAD_CLEAR: f32 = 4.8;
+const UNDER_RAIL_CLEAR: f32 = 5.5;
+/// Deck depth assumed when working out the height a crossing needs (m).
+const NEED_DEPTH: f32 = 1.0;
+/// A deck's top over open water: about two metres of air under the soffit.
+const WATER_DECK: f32 = 3.0;
+/// The steepest a deck climbs to the height a crossing needs.
+const RAMP_GRADE: f32 = 0.16;
+
+/// What a bridge piece must clear: (distance along it from its first point
+/// in metres, the lowest its deck top may be there). Roads and railways
+/// passing underneath need headroom; open water needs a deck above the waves.
+/// `under` gets the crossings with roads (distance along, half width), for
+/// keeping piers off them.
+fn piece_needs(piece: &[[f32; 2]], vt: &VecTile, um: f32, ground: &dyn Fn([f32; 2]) -> f32, mut under: Option<&mut Vec<(f32, f32)>>) -> Vec<(f32, f32)> {
+    let mut needs = Vec::new();
+    if piece.len() < 2 {
+        return needs;
+    }
+    let mut cum = vec![0f32; piece.len()];
+    for i in 1..piece.len() {
+        cum[i] = cum[i - 1] + (Vec2::from(piece[i]) - Vec2::from(piece[i - 1])).length() * um;
+    }
+    let len = cum[piece.len() - 1];
+    let bb = piece.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]);
+    let urban = vt.buildings.len() > 150;
+    // Roads and railways on the ground that cross under it, away from its ends
+    // (where its own approach road joins).
+    for r in vt.roads.iter().filter(|r| r.brunnel == 0 && (r.class <= RC_SERVICE || r.class == RC_RAIL)) {
+        for q in clip(&r.pts, vt.extent) {
+            for w in q.windows(2) {
+                let (c, d) = (Vec2::from(w[0]), Vec2::from(w[1]));
+                if c.x.max(d.x) < bb[0] || c.x.min(d.x) > bb[2] || c.y.max(d.y) < bb[1] || c.y.min(d.y) > bb[3] {
+                    continue;
+                }
+                for i in 0..piece.len() - 1 {
+                    let (a, b) = (Vec2::from(piece[i]), Vec2::from(piece[i + 1]));
+                    let (e, f) = (b - a, d - c);
+                    let den = e.perp_dot(f);
+                    // Parallel (or the same road running along the deck).
+                    if den.abs() < 0.34 * e.length() * f.length() {
+                        continue;
+                    }
+                    let t = (c - a).perp_dot(f) / den;
+                    let u = (c - a).perp_dot(e) / den;
+                    if !(0.0..=1.0).contains(&t) || !(0.0..=1.0).contains(&u) {
+                        continue;
+                    }
+                    let s = cum[i] + (cum[i + 1] - cum[i]) * t;
+                    if s < 4.0 || s > len - 4.0 {
+                        continue;
+                    }
+                    let at = a + e * t;
+                    let clear = if r.class == RC_RAIL { UNDER_RAIL_CLEAR } else { UNDER_ROAD_CLEAR };
+                    needs.push((s, ground(at.into()).max(0.0) + RIBBON_LIFT + clear + NEED_DEPTH));
+                    if let Some(u) = under.as_deref_mut() {
+                        u.push((s, if r.class == RC_RAIL { 2.5 } else { ribbon_half_width(r, urban) }));
+                    }
+                }
+            }
+        }
+    }
+    // Open water: a deck above it, not on it.
+    let mut waters: Vec<(&Vec<[f32; 2]>, [f32; 4])> = Vec::new();
+    for (_, rings) in &vt.water {
+        for ring in rings.iter().filter(|r| r.len() >= 3) {
+            let rb = ring.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]);
+            if rb[0] <= bb[2] && rb[2] >= bb[0] && rb[1] <= bb[3] && rb[3] >= bb[1] {
+                waters.push((ring, rb));
+            }
+        }
+    }
+    if !waters.is_empty() {
+        for i in 0..piece.len() - 1 {
+            let (a, b) = (Vec2::from(piece[i]), Vec2::from(piece[i + 1]));
+            let steps = (((cum[i + 1] - cum[i]) / 8.0).ceil() as usize).max(1);
+            for j in 0..=steps {
+                let t = j as f32 / steps as f32;
+                let at = a.lerp(b, t);
+                if over_water(&waters, at, 0.0) {
+                    needs.push((cum[i] + (cum[i + 1] - cum[i]) * t, ground(at.into()).max(0.0) + WATER_DECK));
+                }
+            }
+        }
+    }
+    needs
 }
 
 fn point_in_ring(p: Vec2, ring: &[[f32; 2]]) -> bool {
@@ -560,10 +675,20 @@ fn grade_profile(ground: &[f32], cum: &[f32], max_grade: f32) -> Vec<f32> {
             z[i] = z[i] * (1.0 - k) + end * k;
         }
     }
+    // The smoothing and the grade cap lower crests and cut into steep
+    // climbs; a street cut metres into the hill is buried by the terrain
+    // drawn over it. Never let the road sink more than a few centimetres
+    // below the ground it runs over.
+    for i in 0..n {
+        z[i] = z[i].max(ground[i] - GRADE_SINK);
+    }
     z[0] = a;
     z[n - 1] = b;
     z
 }
+
+/// How far `grade_profile` may leave a road below the ground under it (m).
+const GRADE_SINK: f32 = 0.05;
 
 /// Height of the triangulated terrain surface under a detail-tile point. This
 /// deliberately mirrors `sources::build_tile` and `sources::tile_indices`
@@ -592,28 +717,45 @@ fn render_ground(cx: &Ctx, p: [f32; 2]) -> f32 {
 /// way into a wall. Long crossings retain the full six metres; short ones get
 /// only as much rise as the road's grade permits, with no arbitrary hump that
 /// would need a matching (and usually nonexistent) approach road.
-fn bridge_profile(ground: &[f32], cum: &[f32], before: f32, after: f32, za: f32, zb: f32, max_grade: f32) -> Vec<f32> {
+///
+/// `needs` are heights the deck must reach at distances along the whole
+/// crossing (a road or railway underneath, open water): the deck climbs to
+/// each at [`RAMP_GRADE`], as far as it can climb from its landings.
+#[allow(clippy::too_many_arguments)]
+fn bridge_profile(ground: &[f32], cum: &[f32], before: f32, after: f32, za: f32, zb: f32, max_grade: f32, needs: &[(f32, f32)]) -> Vec<f32> {
     let n = ground.len();
     let len = cum[n - 1] - cum[0];
     let total = before + len + after;
     let camber = (total * 0.012).min(5.0);
     let clearance = (total * max_grade / std::f32::consts::PI).min(6.0);
     (0..n).map(|i| {
-        let t = (before + cum[i] - cum[0]) / total.max(1e-3);
+        let s = before + cum[i] - cum[0];
+        let t = s / total.max(1e-3);
         let clear = (std::f32::consts::PI * t).sin().max(0.0) * clearance;
-        (za + (zb - za) * t + camber * 4.0 * t * (1.0 - t)).max(ground[i] + clear)
+        let base = (za + (zb - za) * t + camber * 4.0 * t * (1.0 - t)).max(ground[i] + clear);
+        let need = needs.iter().fold(f32::MIN, |m, (sc, zr)| m.max(zr - RAMP_GRADE * (s - sc).abs()));
+        let reach = (za + RAMP_GRADE * s).min(zb + RAMP_GRADE * (total - s));
+        base.max(need.min(reach))
     }).collect()
 }
 
 /// Follow a bridge onward from one of its ends - through other bridge pieces
 /// and across tile borders - to where it lands. Returns the extra length
-/// walked and the ground height at the landing.
-fn bridge_end(src: &crate::sources::Sources, cx: &Ctx, own: &[Vec<[f32; 2]>], start: [f32; 2], skip: usize) -> (f32, f32) {
+/// walked, the height of the landing, and what the walked pieces must clear
+/// (as [`piece_needs`], at distances from `start`). A landing that is still
+/// over water (a crossing cut where the map has no more deck) stands at deck
+/// height above it, the same from either side.
+fn bridge_end(src: &crate::sources::Sources, cx: &Ctx, own_vt: &VecTile, own: &[Vec<[f32; 2]>], start: [f32; 2], skip: usize) -> (f32, f32, Vec<(f32, f32)>) {
     let ext = cx.ext;
+    let um = cx.unit_m;
     let mut tile = cx.id;
     let mut vt: Option<std::sync::Arc<VecTile>> = None;
     let mut pieces: Vec<Vec<[f32; 2]>> = own.to_vec();
+    let mut needs: Vec<(f32, f32)> = Vec::new();
     let (mut p, mut skip, mut extra, mut hopped) = (start, Some(skip), 0.0, false);
+    let ground_in = |tile: TileId, q: [f32; 2]| -> f32 {
+        if tile == cx.id { cx.ground(q) } else { src.elev(tile).map(|e| e.sample((q[0] / ext) as f64, (q[1] / ext) as f64)).unwrap_or(0.0) }
+    };
     for _ in 0..24 {
         let e = edge_of(p, ext);
         if e != 0 && !hopped {
@@ -630,7 +772,7 @@ fn bridge_end(src: &crate::sources::Sources, cx: &Ctx, own: &[Vec<[f32; 2]>], st
             }
             tile = TileId::new(tile.z, x as u32, y as u32);
             let Ok(t) = src.vector(tile) else { break };
-            pieces = bridge_pieces(&t);
+            pieces = bridge_pieces(&t, um);
             vt = Some(t);
             p = q;
             skip = None;
@@ -650,14 +792,23 @@ fn bridge_end(src: &crate::sources::Sources, cx: &Ctx, own: &[Vec<[f32; 2]>], st
             }
         });
         let Some((k, rev)) = next else { break };
-        extra += pieces[k].windows(2).map(|w| ((w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])) * cx.unit_m).sum::<f32>();
+        let piece_len = pieces[k].windows(2).map(|w| ((w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])) * cx.unit_m).sum::<f32>();
+        {
+            let here: &VecTile = vt.as_deref().unwrap_or(own_vt);
+            let t = tile;
+            for (s, z) in piece_needs(&pieces[k], here, um, &|q| ground_in(t, q), None) {
+                needs.push((extra + if rev { piece_len - s } else { s }, z));
+            }
+        }
+        extra += piece_len;
         p = if rev { pieces[k][0] } else { pieces[k][pieces[k].len() - 1] };
         skip = Some(k);
         hopped = false;
     }
-    let _ = vt;
-    let g = if tile == cx.id { cx.ground(p) } else { src.elev(tile).map(|e| e.sample((p[0] / ext) as f64, (p[1] / ext) as f64)).unwrap_or(0.0) };
-    (extra, g.max(0.0))
+    let g = ground_in(tile, p).max(0.0);
+    let here: &VecTile = vt.as_deref().unwrap_or(own_vt);
+    let wet = here.water.iter().any(|(_, rings)| rings.iter().any(|r| r.len() >= 3 && point_in_ring(Vec2::from(p), r)));
+    (extra, if wet { g + WATER_DECK } else { g }, needs)
 }
 
 /// What meets at a road node: legs, the biggest road there, the widest half width.
@@ -910,7 +1061,7 @@ pub fn build(cx: &Ctx, vt: &VecTile, src: &crate::sources::Sources, mesh: &mut M
     let urban = vt.buildings.len() > 150;
     let yellow = cx.lon < -30.0;
     let mut out = Roads { verts: Vec::new(), idx: Vec::new(), net: RoadNet { left: drives_left(cx.lat, cx.lon), ..Default::default() }, mask: vec![0u8; RASTER * RASTER], radius: 0.0 };
-    let own_bridges = bridge_pieces(vt);
+    let own_bridges = bridge_pieces(vt, um);
     // Roads that only repeat another one are not laid a second time.
     let dup = redundant(vt, urban, um);
     let mut mids: Vec<(u64, u32, f32)> = Vec::new();
@@ -1046,18 +1197,25 @@ pub fn build(cx: &Ctx, vt: &VecTile, src: &crate::sources::Sources, mesh: &mut M
             let bridge = (line.brunnel == 1 || auto_bridge) && line.class != RC_PATH && line.class != RC_TRACK;
             let mut zs: Vec<f32> = pts.iter().map(|p| cx.ground(*p)).collect();
             let mut pre = 0.0;
+            // Roads crossing under this deck: (distance along, half width).
+            let mut under: Vec<(f32, f32)> = Vec::new();
             let max_grade = match line.class { RC_MOTORWAY => 0.06, RC_TRUNK => 0.08, RC_PRIMARY | RC_SECONDARY => 0.09, _ => 0.12 };
             if bridge {
                 let me = own_bridges.iter().position(|b| b[0] == piece[0] && b.len() == piece.len()).unwrap_or(usize::MAX);
-                let (ea, za) = bridge_end(src, cx, &own_bridges, pts[0], me);
-                let (eb, zb) = bridge_end(src, cx, &own_bridges, pts[n - 1], me);
+                let (ea, za, needs_a) = bridge_end(src, cx, vt, &own_bridges, pts[0], me);
+                let (eb, zb, needs_b) = bridge_end(src, cx, vt, &own_bridges, pts[n - 1], me);
                 pre = ea;
+                // Everything the whole crossing must clear, in this piece's
+                // terms (distance from the far landing behind its start).
+                let mut needs: Vec<(f32, f32)> = piece_needs(&piece, vt, um, &|q| cx.ground(q), Some(&mut under)).into_iter().map(|(s, z)| (ea + s, z)).collect();
+                needs.extend(needs_a.into_iter().map(|(d, z)| (ea - d, z)));
+                needs.extend(needs_b.into_iter().map(|(d, z)| (ea + len + d, z)));
                 // Match the surface the terrain and water shaders actually draw,
                 // not just independent fine DEM samples. Stay on the shared
                 // centreline: lateral probes could give two pieces that meet at
                 // an angled node different endpoint heights.
-                let floor: Vec<f32> = pts.iter().map(|p| render_ground(cx, *p)).collect();
-                zs = bridge_profile(&floor, &cum, ea, eb, za, zb, max_grade);
+                let floor: Vec<f32> = pts.iter().map(|p| render_ground(cx, *p).max(cx.ground(*p))).collect();
+                zs = bridge_profile(&floor, &cum, ea, eb, za, zb, max_grade, &needs);
             } else {
                 zs = grade_profile(&zs, &cum, max_grade);
             }
@@ -1109,7 +1267,8 @@ pub fn build(cx: &Ctx, vt: &VecTile, src: &crate::sources::Sources, mesh: &mut M
                     for i in 0..n - 1 {
                         while next >= pre + cum[i] && next < pre + cum[i + 1] {
                             let g = cx.ground(pts[i]);
-                            if zs[i] - g > 3.5 {
+                            let on_road = under.iter().any(|(sc, hw)| (next - pre - sc).abs() < hw + 2.5);
+                            if zs[i] - g > 3.5 && !on_road {
                                 let m = cx.metres(pts[i]);
                                 let t = Vec2::new(nrm[i].y, -nrm[i].x).normalize_or_zero();
                                 let (a, b) = (nrm[i].normalize_or_zero() * (half * if sp > 100.0 { 0.9 } else { 0.55 }), t * if sp > 100.0 { 2.6 } else { 0.7 });
@@ -1144,7 +1303,7 @@ pub fn build(cx: &Ctx, vt: &VecTile, src: &crate::sources::Sources, mesh: &mut M
                         let endd = stops.iter().fold(1e4f32, |m, (s, j)| m.min((cum[i] - s).abs() - (j.half - half)));
                         for s in [1.0f32, -1.0] {
                             let p = side(i, s, half);
-                            let pos = cx.pos(p, zs[i] + 0.12);
+                            let pos = cx.pos(p, zs[i] + RIBBON_LIFT);
                             out.radius = out.radius.max(pos.length());
                             out.verts.push(RoadVertex { pos: pos.into(), q: [-s * half, cum[i], half, endd], kind: kind as f32 });
                         }
@@ -1651,7 +1810,7 @@ mod tests {
     fn a_short_bridge_does_not_become_a_six_metre_ramp() {
         let ground = [10.0; 3];
         let cum = [0.0, 6.165, 12.33];
-        let z = bridge_profile(&ground, &cum, 0.0, 0.0, 10.0, 10.0, 0.12);
+        let z = bridge_profile(&ground, &cum, 0.0, 0.0, 10.0, 10.0, 0.12, &[]);
         assert_eq!((z[0], z[2]), (10.0, 10.0));
         assert!(z[1] - 10.0 <= 0.5, "a culvert-sized bridge must stay low: {z:?}");
         for i in 1..z.len() {
@@ -1665,8 +1824,41 @@ mod tests {
         let len = 400.0;
         let ground = [10.0; 3];
         let cum = [0.0, len / 2.0, len];
-        let z = bridge_profile(&ground, &cum, 0.0, 0.0, 10.0, 10.0, 0.06);
+        let z = bridge_profile(&ground, &cum, 0.0, 0.0, 10.0, 10.0, 0.06, &[]);
         assert!(z[1] >= 15.9, "a long crossing still clears the channel by about 6 m: {z:?}");
+    }
+
+    #[test]
+    fn an_overpass_clears_the_road_under_it() {
+        // An 80 m overpass on flat ground with a street crossing under its
+        // middle: the deck climbs to the headroom the street needs and lands
+        // on the ground at both ends.
+        let ground = [10.0; 9];
+        let cum: Vec<f32> = (0..9).map(|i| i as f32 * 10.0).collect();
+        let need = 10.0 + RIBBON_LIFT + UNDER_ROAD_CLEAR + NEED_DEPTH;
+        let z = bridge_profile(&ground, &cum, 0.0, 0.0, 10.0, 10.0, 0.09, &[(40.0, need)]);
+        assert_eq!((z[0], z[8]), (10.0, 10.0), "lands on the ground: {z:?}");
+        assert!(z[4] >= need - 1e-3, "the soffit clears a lorry: deck {:.2}, need {need:.2}", z[4]);
+        for i in 1..z.len() {
+            let grade = (z[i] - z[i - 1]).abs() / (cum[i] - cum[i - 1]);
+            assert!(grade <= RAMP_GRADE + 1e-4, "grade {grade:.3} at sample {i}: {z:?}");
+        }
+        // A short one rises as far as a drivable ramp allows from its landings.
+        let cum: Vec<f32> = (0..5).map(|i| i as f32 * 7.5).collect();
+        let z = bridge_profile(&[10.0; 5], &cum, 0.0, 0.0, 10.0, 10.0, 0.09, &[(15.0, need)]);
+        assert!((z[2] - (10.0 + RAMP_GRADE * 15.0)).abs() < 1e-3, "as high as the ramps reach: {z:?}");
+    }
+
+    #[test]
+    fn a_crossing_continued_over_water_stays_above_it() {
+        // Water needs anywhere along the crossing (here past this piece's
+        // end, where the next deck piece carries on) lift this piece toward
+        // them, and its end is the same height the next piece starts at.
+        let cum: Vec<f32> = (0..5).map(|i| i as f32 * 10.0).collect();
+        let needs: Vec<(f32, f32)> = (0..6).map(|k| (50.0 + k as f32 * 8.0, 5.0 + WATER_DECK)).collect();
+        let z = bridge_profile(&[5.0; 5], &cum, 0.0, 40.0, 5.0, 5.0, 0.09, &needs);
+        assert!(z[4] > 5.0 + WATER_DECK - RAMP_GRADE * 10.0 - 1e-3, "climbing to the deck over the water: {z:?}");
+        assert!(z[4] > z[0], "{z:?}");
     }
 
     #[test]
