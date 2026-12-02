@@ -23,7 +23,10 @@
 //! A car drives at the player when it can see them or is close, and
 //! otherwise follows the road network towards them (or towards where they
 //! were last seen) through [`PoliceWorld::road_guide`]. It backs out when
-//! stuck. Near a player on foot, or a player whose car has stopped, it pulls
+//! stuck. Cars and officers also keep track of whether they are getting any
+//! closer (`stall`): `chase.rs` moves a car that is getting nowhere to a
+//! road nearer the player, and puts an officer stuck on foot back in the
+//! car, but only where the camera cannot see it happen. Near a player on foot, or a player whose car has stopped, it pulls
 //! up and two officers get out. Officers run at the player, stand and shoot
 //! bursts when in range and sight, and handcuff a player who stands still
 //! next to them. When the player drives off, or the stars clear, they run
@@ -184,6 +187,10 @@ pub struct Unit {
     pub mode_t: f64,
     /// What the driver asked for last (for the brake lights and the sound).
     pub controls: VehicleControls,
+    /// Seconds since it last got meaningfully closer to the player (or to
+    /// where they were last seen), and the closest it has been.
+    pub stall: f64,
+    best: f64,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -225,6 +232,10 @@ pub struct Officer {
     strafe_t: f64,
     /// The officer's own aim error this burst.
     sway: (f64, f64),
+    /// Seconds since they last got closer to where they are going (the
+    /// player, or their car's door), and the closest they have been.
+    pub stall: f64,
+    best: f64,
 }
 
 impl Officer {
@@ -310,8 +321,44 @@ impl Force {
         let mut car = Vehicle::spawn(MODEL, COLOUR, pos, yaw);
         car.vel = car.forward() * speed;
         let id = self.next_id;
-        self.units.push(Unit { id, car, health: CAR_HEALTH, aboard: CREW, mode: UnitMode::Pursue, stuck: 0.0, stuck_from: pos, reverse: 0.0, rev_steer: 0.0, tries: 0, search: None, search_t: 0.0, mode_t: 0.0, controls: VehicleControls::default() });
+        self.units.push(Unit { id, car, health: CAR_HEALTH, aboard: CREW, mode: UnitMode::Pursue, stuck: 0.0, stuck_from: pos, reverse: 0.0, rev_steer: 0.0, tries: 0, search: None, search_t: 0.0, mode_t: 0.0, controls: VehicleControls::default(), stall: 0.0, best: f64::MAX });
         id
+    }
+
+    /// Move a car that is getting nowhere to `pos`, facing `yaw` and rolling
+    /// at `speed`: the game's catch-up, done where nobody sees it. It keeps
+    /// its crew, hit points and damage; its stuck and progress checks start
+    /// again.
+    pub fn relocate_unit(&mut self, id: u32, pos: DVec3, yaw: f64, speed: f64) -> bool {
+        let Some(u) = self.unit_mut(id) else { return false };
+        if !pos.is_finite() || !yaw.is_finite() {
+            return false;
+        }
+        let mut car = Vehicle::spawn(MODEL, COLOUR, pos, yaw);
+        car.vel = car.forward() * speed;
+        car.damage = u.car.damage;
+        u.car = car;
+        u.stuck = 0.0;
+        u.stuck_from = pos;
+        u.reverse = 0.0;
+        u.tries = 0;
+        u.stall = 0.0;
+        u.best = f64::MAX;
+        u.search = None;
+        u.search_t = 0.0;
+        true
+    }
+
+    /// An officer stuck on foot (behind a wall, or long lost) gets back in
+    /// their car at once: the game's catch-up, done out of sight. The car
+    /// then takes up the chase. Returns whether there was a car to get into.
+    pub fn reboard_officer(&mut self, id: u32) -> bool {
+        let Some(i) = self.officers.iter().position(|o| o.id == id && o.alive()) else { return false };
+        let unit = self.officers[i].unit;
+        let Some(u) = self.unit_mut(unit) else { return false };
+        u.aboard = (u.aboard + 1).min(CREW);
+        self.officers.remove(i);
+        true
     }
 
     /// Everyone goes home: every car leaves and the officers get back in.
@@ -473,6 +520,20 @@ impl Force {
                     }
                 }
             };
+            // Getting any closer? (Only a crewed car on the chase counts.)
+            if u.mode == UnitMode::Pursue && u.aboard > 0 && q.stars > 0 {
+                let target = if q.seen { q.pos } else { q.last_seen.unwrap_or(q.pos) };
+                let d = (target - u.car.pos).length();
+                if d < 45.0 || d < u.best - 6.0 {
+                    u.best = d;
+                    u.stall = 0.0;
+                } else {
+                    u.stall += dt;
+                }
+            } else {
+                u.best = f64::MAX;
+                u.stall = 0.0;
+            }
             // Stuck against something (pushing on but getting nowhere): back
             // out with the wheel the other way, then try again.
             let mut c = controls;
@@ -549,7 +610,7 @@ impl Force {
                 let mut body = Character::spawn(at, yaw);
                 body.spawn_grace = 1.0;
                 let jitter = self.rand();
-                self.officers.push(Officer { id: self.next_id, unit, body, health: OFFICER_HEALTH, mode: OfficerMode::Chase, fire_cd: 1.2 + jitter, burst: 3, pitch: 0.0, raise: 0.0, hit_t: 9.0, dead_t: 0.0, lie: (0.0, 0.0, false), strafe: 0.0, strafe_t: 0.0, sway: (0.0, 0.0) });
+                self.officers.push(Officer { id: self.next_id, unit, body, health: OFFICER_HEALTH, mode: OfficerMode::Chase, fire_cd: 1.2 + jitter, burst: 3, pitch: 0.0, raise: 0.0, hit_t: 9.0, dead_t: 0.0, lie: (0.0, 0.0, false), strafe: 0.0, strafe_t: 0.0, sway: (0.0, 0.0), stall: 0.0, best: f64::MAX });
             }
             if let Some(u) = self.unit_mut(unit) {
                 u.aboard = 0;
@@ -572,9 +633,10 @@ impl Force {
             let to = q.pos - pos;
             let dist = (to - up * to.dot(up)).length();
             // Decide what to do.
+            let was = o.mode;
             // Back to the car when the stars are gone, or the player has
             // driven off or outrun them on foot.
-            let board = q.stars == 0 || unit_pos.is_none() || (q.in_car() && dist > REBOARD) || dist > REBOARD * 2.0;
+            let board = q.stars == 0 || unit_pos.is_none() || (q.in_car() && dist > REBOARD) || dist > REBOARD * 2.0 || (!q.seen && dist > REBOARD);
             if board {
                 o.mode = OfficerMode::Board;
             } else if o.mode == OfficerMode::Board {
@@ -584,6 +646,10 @@ impl Force {
             if o.mode != OfficerMode::Board {
                 let arrest_close = arrests(q.stars) && dist < 6.0 && !q.in_car();
                 o.mode = if shoot && sight && !arrest_close { OfficerMode::Engage } else { OfficerMode::Chase };
+            }
+            if o.mode != was {
+                o.best = f64::MAX;
+                o.stall = 0.0;
             }
             let mut c = CharacterControls::default();
             let mut face = None;
@@ -663,6 +729,27 @@ impl Force {
             o.body.health = character::MAX_HEALTH;
             let _ = o.body.step(dt, &c, world, wx);
             o.body.health = character::MAX_HEALTH;
+            // Getting any closer to where they are going?
+            let goal = match (o.mode, unit_pos) {
+                (OfficerMode::Board, Some((car, _))) => Some(car),
+                (OfficerMode::Chase, _) => Some(if q.seen { q.pos } else { q.last_seen.unwrap_or(q.pos) }),
+                _ => None,
+            };
+            match goal {
+                Some(g) => {
+                    let d = (g - o.body.pos).length();
+                    if d < 4.0 || d < o.best - 1.5 {
+                        o.best = d;
+                        o.stall = 0.0;
+                    } else {
+                        o.stall += dt;
+                    }
+                }
+                None => {
+                    o.best = f64::MAX;
+                    o.stall = 0.0;
+                }
+            }
             if let Some(b) = face {
                 o.body.yaw = crate::follow_angle(o.body.yaw, b, 10.0, dt).rem_euclid(2.0 * PI);
             }
@@ -1150,6 +1237,67 @@ mod tests {
             reversed |= f.units[0].car.speed() < -0.5;
         }
         assert!(reversed, "it backed away from the wall");
+    }
+
+    #[test]
+    fn a_car_getting_nowhere_is_flagged_and_moved_closer_drives_on() {
+        // Boxed in behind a long wall: it backs out and tries again, but
+        // never gets closer.
+        let w = Flat { wall: Some(([-300.0, 300.0], [-31.0, -26.0])) };
+        let mut f = Force::new(31);
+        let id = f.spawn_unit(at(0.0, -60.0), 0.0, 0.0);
+        let q = quarry(at(0.0, 0.0), 2);
+        let mut ev = Vec::new();
+        run(&mut f, &w, &q, 20.0, &mut ev);
+        let u = f.unit(id).unwrap();
+        assert!(u.stall > 8.0 || u.tries >= 2, "flagged as getting nowhere: stall {:.1} s, {} tries", u.stall, u.tries);
+        // The game's catch-up puts it on the player's side of the wall; it
+        // keeps its crew and hit points, and its checks start over.
+        let health = u.health;
+        assert!(f.relocate_unit(id, at(0.0, -20.0), 0.0, 8.0));
+        let u = f.unit(id).unwrap();
+        assert_eq!((u.stall, u.tries, u.aboard, u.health), (0.0, 0, CREW, health));
+        run(&mut f, &w, &q, 10.0, &mut ev);
+        assert!(ev.iter().any(|e| matches!(e, PoliceEvent::Deployed { .. })), "it reached the player and let its crew out");
+    }
+
+    #[test]
+    fn an_officer_stuck_against_a_wall_stalls_and_can_get_back_in() {
+        let w = Flat { wall: None };
+        let mut f = Force::new(37);
+        let id = f.spawn_unit(at(0.0, -40.0), 0.0, 0.0);
+        let mut q = quarry(at(0.0, 0.0), 2);
+        let mut ev = Vec::new();
+        run(&mut f, &w, &q, 12.0, &mut ev);
+        assert!(!f.officers.is_empty(), "the crew got out");
+        // The player is now beyond a long wall the officers run straight into.
+        let w = Flat { wall: Some(([-400.0, 400.0], [20.0, 24.0])) };
+        q.pos = at(0.0, 70.0);
+        q.last_seen = Some(q.pos);
+        run(&mut f, &w, &q, 12.0, &mut ev);
+        let stuck = f.officers.iter().find(|o| o.alive() && o.stall > 6.0).map(|o| o.id);
+        let o = stuck.expect("an officer pinned at the wall is flagged");
+        let aboard = f.unit(id).unwrap().aboard;
+        assert!(f.reboard_officer(o));
+        assert_eq!(f.unit(id).unwrap().aboard, aboard + 1, "back in the car");
+        assert!(f.officers.iter().all(|x| x.id != o), "and off the street");
+    }
+
+    #[test]
+    fn officers_head_back_to_the_car_once_the_player_is_out_of_sight() {
+        let w = Flat { wall: None };
+        let mut f = Force::new(41);
+        f.spawn_unit(at(0.0, -40.0), 0.0, 0.0);
+        let mut q = quarry(at(0.0, 0.0), 2);
+        let mut ev = Vec::new();
+        run(&mut f, &w, &q, 12.0, &mut ev);
+        assert!(!f.officers.is_empty());
+        // Gone round a corner 70 m off: not seen, beyond REBOARD.
+        q.pos = at(70.0, 0.0);
+        q.seen = false;
+        q.last_seen = Some(at(0.0, 0.0));
+        run(&mut f, &w, &q, 0.5, &mut ev);
+        assert!(f.officers.iter().filter(|o| o.alive()).all(|o| o.mode == OfficerMode::Board), "they go back to the car to search");
     }
 
     #[test]

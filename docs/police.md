@@ -86,6 +86,27 @@ sight (after six, at any distance over 60 m) and dispatch sends another.
 Collisions with the player's car go through the same traffic-hit path as
 any other car.
 
+**Catching up.** Cars and officers keep track of whether they are getting any
+closer to the player, or to where the player was last seen (`Unit::stall`,
+`Officer::stall`). Once a second, `Game::police_catch_up` deals with the ones
+that are not, but only where the camera cannot see it happen: further than
+260 m off, or out of view and more than 30-40 m away.
+
+- A pursuing car that has backed out twice without getting free, has got no
+  closer for 8 s while still outside reach (60 m of a player in sight, or
+  the search circle plus 40 m), or is over 320 m away, is moved. It goes to a
+  road 70-150 m from the player (or the last-seen point) that is out of view,
+  clear of traffic and at least 30 m closer than it was, facing the player
+  along the road. It keeps its crew, hit points and damage. At most one car
+  moves each second, the worst first.
+- An officer who has got no closer to the player for 6 s (pinned against a
+  wall, more than 12 m off), or no closer to the car for 4 s while going back
+  to it, gets back in the car at once. A car whose crew is back takes up the
+  chase, so a single stuck officer can no longer hold a car at the kerb.
+
+New cars also come in facing the player along their road, rather than
+whichever way the road ran.
+
 **Officers.** Officers run at the player. At one or two stars, a player who
 stands still within 1.7 m for 1.6 s is handcuffed (the arrest bar fills on the
 HUD; moving resets it). From two stars, officers in range and in sight stop
@@ -93,8 +114,8 @@ and fire three-round bursts. Spread narrows with the stars, widens with
 distance and with the player's speed, and each round does 4 + 1.2 × stars
 damage. In a car, the body stops most rounds; about one in three comes
 through the glass. Police rounds do not hit bystanders. When the player
-drives off or the stars clear, officers run back and get in, and the car
-leaves.
+drives off, gets out of their sight more than 55 m away, or the stars clear,
+officers run back and get in, and the car carries on the chase or leaves.
 
 **Fighting back.** An officer has 100 hit points, so three rifle rounds put one
 down. An officer who goes down drops a full rifle magazine (30 rounds) as a
@@ -168,7 +189,10 @@ all that is needed: run, hide, shoot back, or walk or drive over a crate.
     officers go down to rifle rounds and bodies are cleared; the crew
     reboards and the car leaves when the stars clear; ramming at three
     stars; a stuck car backs out; the player's car knocks officers down; the
-    driver steers toward its aim.
+    driver steers toward its aim; a boxed-in car is flagged as stalled and,
+    once moved, reaches the player and lets its crew out; an officer pinned
+    against a wall stalls and gets back in; officers head back to the car
+    once the player is out of sight.
   - `pickups`: deterministic cells, placement on the pavement and waiting for
     the ground, refilling ammunition and health, respawn, and drops taken
     once and expiring.
@@ -188,7 +212,11 @@ headless runs check behaviour, not pixels.
 
 ## Limitations
 
-- No cover, flanking or group tactics. Officers run straight at the player.
+- No cover, flanking or group tactics. Officers run straight at the player;
+  one who gets stuck is put back in the car out of sight rather than walked
+  round the obstacle.
+- The catch-up moves cars and officers only out of the camera's view; a car
+  stuck in plain sight still has to back out by itself.
 - No helicopters, road blocks or SWAT. Five stars is just more cars, faster
   and more accurate.
 - Police cars follow the road graph greedily and drive straight when close.

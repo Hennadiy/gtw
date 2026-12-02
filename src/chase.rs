@@ -59,6 +59,8 @@ pub(crate) struct Law {
     /// When shooting at the police last counted as a crime (a burst into a
     /// police car is one offence, not one per round).
     assault_t: f64,
+    /// Seconds to the next look for police getting nowhere (`police_catch_up`).
+    catchup_t: f64,
     /// A car has been sent since the stars last came on.
     dispatched: bool,
     /// A car has come within sight range of the search since the stars
@@ -83,11 +85,14 @@ pub(crate) struct Stats {
     pub wasted: u32,
     pub pickups: u32,
     pub lost: u32,
+    /// Cars moved closer, and officers put back in their car, out of sight.
+    pub relocated: u32,
+    pub reboarded: u32,
 }
 
 impl Law {
     pub fn new(script: bool) -> Self {
-        Self { wanted: Wanted::default(), force: Force::new(0x9e37_79b9_7f4a_7c15), pickups: Default::default(), spawn_t: 2.0, sight_t: 0.0, pickup_t: 0.0, alarm_t: 0.0, gunfire_t: 0.0, ram_t: 0.0, assault_t: -10.0, dispatched: false, arrived: false, banner: None, script: script.then_some((0, 0.0)), stats: Stats::default() }
+        Self { wanted: Wanted::default(), force: Force::new(0x9e37_79b9_7f4a_7c15), pickups: Default::default(), spawn_t: 2.0, sight_t: 0.0, pickup_t: 0.0, alarm_t: 0.0, gunfire_t: 0.0, ram_t: 0.0, assault_t: -10.0, catchup_t: 1.0, dispatched: false, arrived: false, banner: None, script: script.then_some((0, 0.0)), stats: Stats::default() }
     }
 }
 
@@ -204,6 +209,11 @@ impl Game {
         for e in events {
             self.police_event(e);
         }
+        self.law.catchup_t -= dt;
+        if self.law.catchup_t <= 0.0 {
+            self.law.catchup_t = 1.0;
+            self.police_catch_up();
+        }
         // Recall cars that left, and cars boxed in for good, once nobody is
         // looking (dispatch sends another in place of a boxed-in one).
         let cam = self.cam_pos;
@@ -301,6 +311,113 @@ impl Game {
         }
     }
 
+    /// Police who are getting nowhere catch up, where the camera cannot see
+    /// it happen. A car boxed in, lost in the road network, or left far
+    /// behind is moved to a road 70-150 m from the player (or from where they
+    /// were last seen), nearer than it was and facing them. An officer stuck
+    /// on foot (against a wall, or running back to a car they cannot reach)
+    /// gets back in the car, which then takes up the chase.
+    fn police_catch_up(&mut self) {
+        let stars = self.law.wanted.stars();
+        if stars == 0 {
+            return;
+        }
+        let cam = self.cam_pos;
+        let unseen = |w: &crate::world::World, p: DVec3, near: f64| {
+            let d = (p - cam).length();
+            d > 260.0 || (d > near && !w.in_view(p - cam, 4.0))
+        };
+        let seen = self.law.wanted.seen;
+        let target = if seen { self.focus_pos() } else { self.law.wanted.last_seen.unwrap_or(self.focus_pos()) };
+        let reach = if seen { 60.0 } else { self.law.wanted.search_radius() + 40.0 };
+        // Officers first: one back in the car frees it to drive.
+        let stuck: Vec<u32> = self
+            .law
+            .force
+            .officers
+            .iter()
+            .filter(|o| o.alive() && unseen(&self.world, o.body.pos, 30.0))
+            .filter(|o| {
+                let d = (o.body.pos - self.focus_pos()).length();
+                (o.mode == police::OfficerMode::Board && o.stall > 4.0) || (o.mode == police::OfficerMode::Chase && o.stall > 6.0 && d > 12.0)
+            })
+            .map(|o| o.id)
+            .collect();
+        for id in stuck {
+            if self.law.force.reboard_officer(id) {
+                self.law.stats.reboarded += 1;
+                if self.law.script.is_some() {
+                    println!("police [{:.1}s]: an officer got back in the car", self.real);
+                }
+            }
+        }
+        // Then the cars: at most one a second, the worst first.
+        let mut worst: Option<(f64, u32, f64)> = None;
+        for u in &self.law.force.units {
+            if u.mode != police::UnitMode::Pursue || u.aboard == 0 {
+                continue;
+            }
+            let d = (u.car.pos - target).length();
+            let stuck = u.tries >= 2 || (u.stall > 8.0 && d > reach) || d > 320.0;
+            if !stuck || !unseen(&self.world, u.car.pos, 40.0) {
+                continue;
+            }
+            let how = u.stall + u.tries as f64 * 5.0 + d / 50.0;
+            if worst.is_none_or(|w| how > w.0) {
+                worst = Some((how, u.id, d));
+            }
+        }
+        let Some((_, id, d)) = worst else { return };
+        let Some((pos, yaw)) = self.catch_up_spot(target, 70.0, 150.0, d - 30.0) else { return };
+        let speed = police::pursuit_speed(stars) * 0.5;
+        if self.law.force.relocate_unit(id, pos, yaw, speed) {
+            self.law.stats.relocated += 1;
+            if self.law.script.is_some() {
+                println!("police [{:.1}s]: a car caught up from {d:.0} m to {:.0} m", self.real, (pos - target).length());
+            }
+        }
+    }
+
+    /// A road spot `min`..`max` metres from `centre`, out of the camera's
+    /// view, clear of traffic and closer to it than `closer` metres, facing
+    /// it; without roads, open dry ground.
+    fn catch_up_spot(&mut self, centre: DVec3, min: f64, max: f64, closer: f64) -> Option<(DVec3, f64)> {
+        let cam = self.cam_pos;
+        let face = |p: DVec3, yaw: f64| {
+            // The road's own heading, the way that points at the player.
+            let want = police::bearing(p, centre);
+            let d = (want - yaw + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+            if d.abs() > std::f64::consts::FRAC_PI_2 { (yaw + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) } else { yaw }
+        };
+        let hidden = |w: &crate::world::World, p: DVec3| (p - cam).length() > 40.0 && !w.in_view(p - cam, 4.0);
+        for _ in 0..10 {
+            let pick = self.rng.f() as f64;
+            let Some((p, yaw)) = self.world.road_spawn(centre, min, max, pick) else { break };
+            if (p - centre).length() > closer || !hidden(&self.world, p) {
+                continue;
+            }
+            let mut near = Vec::new();
+            self.world.traffic_bodies_near(p, 9.0, &mut near);
+            if !near.is_empty() || self.law.force.units.iter().any(|u| (u.car.pos - p).length() < 9.0) {
+                continue;
+            }
+            return Some((p, face(p, yaw)));
+        }
+        let (e, n, _) = geo::enu(centre);
+        for _ in 0..8 {
+            let a = self.rng.f() as f64 * std::f64::consts::TAU;
+            let r = min + (max - min) * self.rng.f() as f64;
+            let p = centre + (e * a.sin() + n * a.cos()) * r;
+            let Some(s) = self.world.surface_at(p + p.normalize() * 50.0) else { continue };
+            let p = p.normalize() * (geo::R + s.h);
+            if s.water || self.world.solid_at(p + p.normalize() * 1.0).is_some() || (p - centre).length() > closer || !hidden(&self.world, p) {
+                continue;
+            }
+            return Some((p, police::bearing(p, centre)));
+        }
+        None
+    }
+
     /// Where a police car comes in: on a road 140-260 m off, out of sight if
     /// it can be; without roads (open country, a test world), on open ground.
     fn police_spawn_spot(&mut self) -> Option<(DVec3, f64)> {
@@ -321,6 +438,10 @@ impl Game {
             if !near.is_empty() {
                 continue;
             }
+            // The road's way that points towards the player.
+            let want = police::bearing(p, centre);
+            let off = (want - yaw + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+            let yaw = if off.abs() > std::f64::consts::FRAC_PI_2 { (yaw + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) } else { yaw };
             if !self.world.in_view(p - cam, 4.0) {
                 return Some((p, yaw));
             }
