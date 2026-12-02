@@ -572,6 +572,49 @@ pub fn spawn(net: &RoadNet, tile_seed: u32) -> Vec<Ped> {
     }
     out
 }
+/// Walk the other way along the same path, on the same pavement. The
+/// offset and side are measured to the right of the way someone walks, so
+/// both change sign with it; flipping only `fwd` would mirror them onto
+/// the far pavement in one frame.
+fn turn_round(p: &mut Ped) {
+    p.fwd = !p.fwd;
+    p.off = -p.off;
+    p.side = -p.side;
+    if let Some(c) = p.cross.as_mut() {
+        c.from = -c.from;
+        c.to = -c.to;
+    }
+}
+
+/// Put a walker who has just changed paths back where they were (`was`,
+/// tile frame): the lateral offset and pavement side come from the new
+/// path, and whatever is left along it goes into `push`, which they walk
+/// off as they go.
+fn settle_onto_path(net: &RoadNet, p: &mut Ped, was: Vec3, up: Vec3) {
+    let path = path_of(net, p);
+    let (centre, raw) = path.sample(p.s.clamp(0.0, path.len));
+    let dir = (if p.fwd { raw } else { -raw }).normalize_or_zero();
+    let right = dir.cross(up).normalize_or_zero();
+    if right == Vec3::ZERO || !was.is_finite() {
+        return;
+    }
+    let off = (was - p.push - centre).dot(right);
+    if !off.is_finite() {
+        return;
+    }
+    p.off = off;
+    if !p.walk && off.abs() > 0.5 {
+        p.side = if off > 0.0 { 1 } else { -1 };
+    }
+    if let Some(now) = pose(net, p, up).map(|q| q.pos) {
+        let rest = was - now;
+        let rest = rest - up * rest.dot(up);
+        if rest.is_finite() {
+            p.push += rest;
+        }
+    }
+}
+
 fn walk_offset(p: &Path) -> f32 {
     if p.walk {
         WALK_OFF
@@ -1118,7 +1161,7 @@ pub fn step(net: &RoadNet, peds: &mut Vec<Ped>, dt: f32, up: Vec3, cars: &[Car],
                 let path_dir = dir * if p.fwd { 1.0 } else { -1.0 };
                 let toward = (a.pos - me).dot(path_dir);
                 if (p.state == State::Flee && toward > 0.0) || (p.state == State::Help && toward < 0.0) {
-                    p.fwd = !p.fwd;
+                    turn_round(p);
                 }
             }
         }
@@ -1231,6 +1274,7 @@ pub fn step(net: &RoadNet, peds: &mut Vec<Ped>, dt: f32, up: Vec3, cars: &[Car],
                 }
                 let total: f32 = opts.iter().map(|o| o.4).sum();
                 if total > 0.0 {
+                    let was = pose(net, p, up).map(|q| q.pos);
                     let mut pick = hash(p.seed, tick) * total;
                     for o in &opts {
                         if pick < o.4 {
@@ -1243,9 +1287,17 @@ pub fn step(net: &RoadNet, peds: &mut Vec<Ped>, dt: f32, up: Vec3, cars: &[Car],
                         }
                         pick -= o.4;
                     }
+                    // Onto the new path from exactly where they stood: the
+                    // side and offset are measured against it, and what is
+                    // left along it is a shove they walk off. (Taking the
+                    // old offset over put a walker turning left on the far
+                    // corner of the junction in one frame.)
+                    if let Some(was) = was {
+                        settle_onto_path(net, p, was, up);
+                    }
                 } else {
                     // Dead end: turn around, staying on the same pavement.
-                    p.fwd = !p.fwd;
+                    turn_round(p);
                     p.s = p.s.clamp(0.0, path.len);
                     p.speed = 0.0;
                 }
@@ -2051,6 +2103,70 @@ mod tests {
             assert!(peds[0].s.is_finite());
         }
         assert_eq!(peds[0].path, 1, "it stayed on the first street instead of turning");
+    }
+
+    /// A straight path from `a` to `b` (tile frame, y up).
+    fn between(a: Vec3, b: Vec3, walk: bool) -> Path {
+        let len = (b - a).length();
+        let mut p = straight(len, walk);
+        p.pts = vec![a, b];
+        p.local = vec![[a.x, a.z], [b.x, b.z]];
+        p
+    }
+
+    #[test]
+    fn nobody_jumps_at_a_junction_a_dead_end_or_when_fleeing() {
+        // An L: east along x, then a left turn north along z at the corner,
+        // where it ends. Walkers on both pavements, and gunfire to make
+        // some of them turn and run.
+        let mut a = between(Vec3::ZERO, Vec3::new(120.0, 0.0, 0.0), false);
+        let mut b = between(Vec3::new(120.0, 0.0, 0.0), Vec3::new(120.0, 0.0, 90.0), false);
+        a.nodes = [1, 2];
+        b.nodes = [2, 3];
+        let links = vec![crate::roads::PedLink { path: 0, walk: false, at: 120.0, end: 1 }, crate::roads::PedLink { path: 1, walk: false, at: 0.0, end: 0 }];
+        let n = RoadNet { paths: vec![a, b], ped_nodes: [(2, links)].into_iter().collect(), ..Default::default() };
+        let mut peds: Vec<Ped> = (0..12)
+            .map(|k| {
+                let side = if k % 2 == 0 { 1 } else { -1 };
+                let mut p = placed(k as u32 % 2, 20.0 + k as f32 * 7.0, k % 3 != 0, side, false);
+                p.seed = 100 + k;
+                p.speed = 1.4;
+                p
+            })
+            .collect();
+        let alarm = Alarm { pos: Vec3::new(110.0, 0.0, 30.0), kind: AlarmKind::Gunfire, strength: 1.0 };
+        let dt = 1.0 / 30.0;
+        let mut last: Vec<Option<Vec3>> = peds.iter().map(|p| pose(&n, p, up()).map(|q| q.pos)).collect();
+        let mut turned = 0;
+        for tick in 0..2400 {
+            let alarms = if tick % 300 == 0 { vec![alarm] } else { Vec::new() };
+            let before: Vec<(u32, bool)> = peds.iter().map(|p| (p.path, p.fwd)).collect();
+            step(&n, &mut peds, dt, up(), &[], &[], None, &alarms, tick, Vec3::new(100.0, 0.0, 10.0));
+            for (i, p) in peds.iter().enumerate() {
+                if before[i] != (p.path, p.fwd) {
+                    turned += 1;
+                }
+                let now = pose(&n, p, up()).map(|q| q.pos);
+                if let (Some(a), Some(b)) = (last[i], now) {
+                    // A sprinting body covers under 0.2 m in a frame; nobody
+                    // may cross the street in one.
+                    assert!((b - a).length() < 0.6, "walker {i} jumped {:.2} m at tick {tick} (path {}, fwd {})", (b - a).length(), p.path, p.fwd);
+                }
+                last[i] = now;
+            }
+        }
+        assert!(turned > 5, "the walkers changed paths or turned round: {turned}");
+    }
+
+    #[test]
+    fn turning_round_keeps_the_pavement() {
+        let n = net(vec![straight(100.0, false)]);
+        let mut p = placed(0, 50.0, true, 1, false);
+        let at = pose(&n, &p, up()).unwrap().pos;
+        turn_round(&mut p);
+        assert!(!p.fwd);
+        let now = pose(&n, &p, up()).unwrap().pos;
+        assert!((now - at).length() < 1e-4, "turning round moved them {:.2} m", (now - at).length());
     }
 
     #[test]

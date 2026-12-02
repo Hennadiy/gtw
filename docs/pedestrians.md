@@ -25,6 +25,15 @@ those s coordinates, and waits at the kerb if a moving car is within reach of
 the zebra. The body position comes from `Path::sample`/`Path::alt`, so feet stay
 on the ribbon the roads are drawn on; there is no fall through a loading tile.
 
+A walker's lateral offset and pavement side are measured to the right of the
+way they walk. Turning round (a dead end, or fleeing gunfire) flips both with
+the direction (`turn_round`), and changing paths at a junction re-measures
+them against the new path from where the body stands, putting any remainder
+along the path into the shove they walk off (`settle_onto_path`). Nobody
+moves more than one step's distance in a frame: before this, a walker
+turning left at a corner, or turning round to flee, was mirrored onto the far
+pavement in a single frame.
+
 ## Streaming, density and the daily rhythm
 
 `World::update_crowds` is called on the ground (walking, driving, or falling).
@@ -137,7 +146,10 @@ crowd is ambient. Crimes the crowd sees raise the wanted stars (see
 - `cargo test pedestrians::tests` covers sidewalk/kerb clamping, crossing at
   the painted zebra, stable group avoidance, gunfire/help reactions, traffic
   impacts and witness events, the weapon/police hooks, turning at nodes, the
-  time-of-day curve, and a 100+ pedestrian LOD/frame-budget check.
+  time-of-day curve, and a 100+ pedestrian LOD/frame-budget check;
+  `nobody_jumps_at_a_junction_a_dead_end_or_when_fleeing` walks a crowd round
+  an L-shaped corner with gunfire for 80 s and fails on any jump over 0.6 m
+  in a frame (it fails with an 11.8 m jump without the fix).
 - `cargo test world::tests::a_crowd` and the `pedestrian` world tests cover
   spawn/despawn at streaming distance, finite near/far instances, and a driven
   car hurting a pedestrian.
