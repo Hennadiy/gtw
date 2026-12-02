@@ -10490,6 +10490,33 @@ struct App {
     frame_pacer: frame_pacer::FramePacer,
 }
 
+impl App {
+    /// One frame, when the pacer says one is due; quits when the game asks to.
+    fn draw_frame(&mut self) {
+        let Some(g) = self.game.as_mut() else { return };
+        // The OS can also request redraws before our frame deadline.
+        let now = Instant::now();
+        if self.frame_pacer.control_flow(now, g.gfx.fps_cap) != ControlFlow::Poll {
+            return;
+        }
+        self.frame_pacer.frame_started(now);
+        g.frame();
+        if g.frame == 1 {
+            progress::step("ready");
+        }
+        if g.quit {
+            g.save_now();
+            g.keep_settings(true);
+            if !std::env::args().any(|a| a == "--headless" || a == "--shot" || a == "--record" || a == "--bench") { g.src.google.save(); }
+            // Worker threads may be mid-download, so the process just
+            // exits; but the GPU device is torn down first: exiting
+            // under the driver's shader compiler threads can crash it.
+            self.game = None;
+            std::process::exit(0);
+        }
+    }
+}
+
 impl ApplicationHandler for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.game.is_some() {
@@ -10497,7 +10524,13 @@ impl ApplicationHandler for App {
         }
         progress::step("window");
         let title = if self.args.bench.is_some() { "GTW: graphics test" } else { "GTW" };
-        let attrs = Window::default_attributes().with_title(title).with_inner_size(winit::dpi::PhysicalSize::new(self.args.size.0, self.args.size.1));
+        // A headless run (tests, scripted checks) never shows its window or
+        // takes the keyboard focus from whatever the user is doing.
+        let attrs = Window::default_attributes()
+            .with_title(title)
+            .with_inner_size(winit::dpi::PhysicalSize::new(self.args.size.0, self.args.size.1))
+            .with_visible(!self.args.headless)
+            .with_active(!self.args.headless);
         let window = Arc::new(el.create_window(attrs).expect("window"));
         match Game::new(window, &self.args) {
             Ok(g) => self.game = Some(g),
@@ -10559,28 +10592,7 @@ impl ApplicationHandler for App {
                 std::process::exit(0);
             }
             WindowEvent::Resized(s) => g.r.resize(s.width, s.height),
-            WindowEvent::RedrawRequested => {
-                // The OS can also request redraws before our frame deadline.
-                let now = Instant::now();
-                if self.frame_pacer.control_flow(now, g.gfx.fps_cap) != ControlFlow::Poll {
-                    return;
-                }
-                self.frame_pacer.frame_started(now);
-                g.frame();
-                if g.frame == 1 {
-                    progress::step("ready");
-                }
-                if g.quit {
-                    g.save_now();
-                    g.keep_settings(true);
-                    if !std::env::args().any(|a| a == "--headless" || a == "--shot" || a == "--record" || a == "--bench") { g.src.google.save(); }
-                    // Worker threads may be mid-download, so the process just
-                    // exits; but the GPU device is torn down first: exiting
-                    // under the driver's shader compiler threads can crash it.
-                    self.game = None;
-                    std::process::exit(0);
-                }
-            }
+            WindowEvent::RedrawRequested => self.draw_frame(),
             WindowEvent::Focused(false) => {
                 g.release_mouse_capture();
                 g.cancel_cockpit_input();
@@ -10774,14 +10786,20 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let headless = self.args.headless;
         if let Some(g) = &mut self.game {
             // Answer tool calls even when redraws are delayed; screenshots wait for a frame.
             g.pump_mcp();
             let flow = self.frame_pacer.control_flow(Instant::now(), g.gfx.fps_cap);
-            if flow == ControlFlow::Poll {
+            if flow == ControlFlow::Poll && !headless {
                 g.window.request_redraw();
             }
             event_loop.set_control_flow(flow);
+        }
+        // A headless run's window is never shown, and Windows sends no paint
+        // messages to a hidden window: its frames are drawn from the loop.
+        if headless {
+            self.draw_frame();
         }
     }
 }
