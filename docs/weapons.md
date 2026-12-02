@@ -185,7 +185,7 @@ saved.
   the destruction system's loose pieces, and shots then pass through them.
 - People who are hit play the crowd's rigid hit, down and dead poses, not a
   ragdoll.
-- Weapons cannot be used from a car or in flight. Spare rounds come from
+- Weapons cannot be used from a car, in flight or while swimming.
   the crates on the pavements and from officers' drops (see
   [police.md](police.md)).
 - The police respond to the wanted level; see [police.md](police.md).

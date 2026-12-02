@@ -2592,6 +2592,12 @@ impl Game {
                 if self.character.car_bailout.is_some() {
                     return;
                 }
+                // Nor is treading water: swim ashore first.
+                if self.character.swimming {
+                    self.status = t!("ground.swimming").into();
+                    self.status_until = self.real + 2.0;
+                    return;
+                }
                 // The car left behind first, then a moving car being flagged
                 // down, then a parked one at the kerb, then an aircraft.
                 if let Some(v) = self.last_car.as_ref().filter(|v| (v.pos - self.character.pos).length() < 4.0) {
@@ -2700,6 +2706,7 @@ impl Game {
         self.character.air = 0.0;
         self.character.fall = None;
         self.character.car_bailout = None;
+        self.character.swimming = false;
         self.mode = Mode::Drive;
         self.vehicle = Some(v);
         self.last_car = None;
@@ -3002,11 +3009,15 @@ impl Game {
             }
             self.status = t!("ground.water_landing").into();
             self.status_until = self.real + 6.0;
-            // Swimming is a separate feature: the body is washed ashore at
-            // the nearest dry land. In open water it is rescued to the nearest
-            // airfield, so a sea bailout always has an outcome. A fatal impact
-            // has already respawned the body; it is still got out of the water.
-            if let Some(land) = character::safe_point(&self.world, fall_pos).or_else(|| character::safe_point(&self.world, self.character.home)) {
+            // With dry land within reach the body swims for it. Further out it
+            // is washed ashore at the nearest dry land, and in open water it
+            // is rescued to the nearest airfield, so a sea bailout always has
+            // an outcome. A fatal impact has already respawned the body; it
+            // is still got out of the water.
+            if self.character.swimming && character::safe_point(&self.world, fall_pos).is_some() {
+                self.character.health = self.character.health.max(1.0);
+            } else if let Some(land) = character::safe_point(&self.world, fall_pos).or_else(|| character::safe_point(&self.world, self.character.home)) {
+                self.character.swimming = false;
                 self.character.pos = land;
                 self.character.vel = DVec3::ZERO;
                 self.character.last_safe = land;
@@ -4530,9 +4541,25 @@ impl Game {
                 let right = self.audio_right(self.cam_pos);
                 let (gain, pan) = audio::emitter_gain_pan(self.cam_pos, right, self.character.pos);
                 for surface in &s.footsteps {
-                    a.event(audio::Event::Footstep { surface: *surface, gain, pan });
+                    if self.character.swimming {
+                        a.event(audio::Event::Stroke { gain, pan });
+                    } else {
+                        a.event(audio::Event::Footstep { surface: *surface, gain, pan });
+                    }
                 }
             }
+        }
+        // In and out of the water.
+        if s.entered_water && s.water.is_none() {
+            if let Some(a) = &self.audio {
+                a.event(audio::Event::Splash(0.6));
+            }
+            self.status = t!("ground.swimming").into();
+            self.status_until = self.real + 3.0;
+        }
+        if s.left_water {
+            self.status = t!("ground.out_of_water").into();
+            self.status_until = self.real + 2.0;
         }
         // Traffic is solid: a car that runs into the body knocks it away, hurts
         // it, and brakes for a few seconds afterwards.
@@ -4635,6 +4662,13 @@ impl Game {
             self.status = t!("ground.water_stall").into();
             self.status_until = self.real + 4.0;
         }
+        // A car in the water does not float for long: once it has nearly
+        // stopped, the driver climbs out and swims.
+        if self.vehicle.as_ref().is_some_and(|v| v.water && v.sunk > 1.2 && v.vel.length() < 2.5) {
+            self.exit_car();
+            self.status = t!("ground.water_stall").into();
+            self.status_until = self.real + 4.0;
+        }
     }
 
     /// The controls of an aircraft nobody is flying: the engine at idle and a
@@ -4662,6 +4696,19 @@ impl Game {
     /// friction or a wall stops it.
     fn step_unmanned_car(&mut self, dt: f64) {
         let Some(mut v) = self.last_car.take() else { return };
+        // A car left in the water fills, settles lower and goes down.
+        if v.water && v.vel.length() < 2.5 {
+            v.sunk += dt;
+            if v.sunk > 2.0 {
+                let up = v.pos.normalize();
+                v.pos -= up * (dt * 0.3);
+                v.vel = DVec3::ZERO;
+            }
+            if v.sunk < 10.0 {
+                self.last_car = Some(v);
+            }
+            return;
+        }
         if v.speed().abs() < 0.05 && v.grounded {
             self.last_car = Some(v);
             return;
@@ -8718,6 +8765,7 @@ impl Game {
                     car: c.car_bailout,
                     time: self.real,
                     aim: self.arms_pose(),
+                    swim: if c.swimming { 1.0 } else { 0.0 },
                 };
                 let rig = avatar::pose(&motion);
                 if avatar_drawn(self.mode, self.ground_first_person) {

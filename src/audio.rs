@@ -169,6 +169,8 @@ pub enum Event {
     DryFire(f32),
     /// ammunition or a first-aid kit picked up (gain)
     Pickup(f32),
+    /// a stroke through the water while swimming (gain, pan)
+    Stroke { gain: f32, pan: f32 },
 }
 
 /// The kind of pedestrian voice.
@@ -2043,6 +2045,18 @@ impl Synth {
                     Voice::new(0.2, pan, Bus::Ground).tone(r.range(160.0, 240.0), 90.0, 0.30 * g, 0.03).noise(3800.0, 1500.0, 0.8, 0.40 * g, 0.04)
                 };
                 self.push(v);
+            }
+            Event::Stroke { gain, pan } => {
+                let g = gain.clamp(0.0, 1.2);
+                if g <= 0.001 {
+                    return;
+                }
+                // A scoop of water and its splash running off.
+                let scoop = Voice::new(0.35, pan, Bus::Ground).noise(r.range(700.0, 1000.0), 350.0, 0.7, 0.35 * g, 0.18);
+                let run = Voice::new(0.5, pan, Bus::Ground).delay(0.08).noise(3400.0, 2000.0, 0.8, 0.12 * g, 0.3);
+                for v in [scoop, run] {
+                    self.push(v);
+                }
             }
             Event::Reload(s) => {
                 let s = s.clamp(0.1, 1.5);

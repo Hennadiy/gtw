@@ -285,6 +285,8 @@ pub struct Vehicle {
     pub steer: f64,
     pub grounded: bool,
     pub water: bool,
+    /// Seconds the car has been in the water: it fills and goes down.
+    pub sunk: f64,
     /// Wheel rotation (radians).
     pub wheel_spin: f64,
     pub roll: f32,
@@ -320,7 +322,7 @@ impl Vehicle {
         let yaw = if yaw.is_finite() { yaw } else { 0.0 };
         let cda = drag_area(&tuning);
         let g = cars::player_geom(model);
-        Self { model, colour, pos, vel: DVec3::ZERO, yaw, gear: 1, damage: VehicleDamage::intact(), steer: 0.0, grounded: false, water: false, wheel_spin: 0.0, roll: 0.0, pitch: 0.0, rpm: 0.0, load: 0.0, brake: 0.0, handbrake: false, distance: 0.0, extent: g.half, length: CAR_LEN[model as usize] as f64, width_m: g.half[0] * 2.0, tuning, cda, spawn_grace: 1.0, traffic_cool: 0.0 }
+        Self { model, colour, pos, vel: DVec3::ZERO, yaw, gear: 1, damage: VehicleDamage::intact(), steer: 0.0, grounded: false, water: false, wheel_spin: 0.0, roll: 0.0, pitch: 0.0, rpm: 0.0, load: 0.0, brake: 0.0, handbrake: false, distance: 0.0, extent: g.half, length: CAR_LEN[model as usize] as f64, width_m: g.half[0] * 2.0, tuning, cda, spawn_grace: 1.0, traffic_cool: 0.0, sunk: 0.0 }
     }
 
     /// Length and width for the collision box and the drawn meshes (m).
@@ -450,6 +452,7 @@ impl Vehicle {
             None => (self.pos.length() - geo::R, up, self.water, Surface::Grass),
         };
         self.water = water;
+        self.sunk = if water { self.sunk + h } else { 0.0 };
         if water {
             // A car in water is not buoyant: the engine drowns and it drags to a stop.
             self.damage.engine = 0.0;

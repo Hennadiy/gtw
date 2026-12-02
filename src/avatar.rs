@@ -178,6 +178,9 @@ pub struct Motion {
     /// A weapon in hand: the arms hold it and the chest turns into it (see
     /// [`weapon_mount`]). Only on foot, not while falling or rolling.
     pub aim: Option<Aim>,
+    /// 0 on land .. 1 swimming: the arms sweep a breaststroke (or scull,
+    /// treading water) and the legs kick slowly below the surface.
+    pub swim: f64,
 }
 
 /// Which weapon the avatar holds, which way it points and how far it is
@@ -1317,10 +1320,51 @@ pub fn pose(m: &Motion) -> RigPose {
             rig.translated(0.0, lift, 0.0);
         }
     }
+    if m.swim > 0.01 {
+        swim_arms(&mut rig, m);
+        return rig;
+    }
     if let Some(aim) = m.aim.filter(|_| fall + chute < 0.01) {
         hold(&mut rig, &aim);
     }
     rig
+}
+
+/// The arms in the water: a breaststroke while swimming (reach forward
+/// together, sweep out and back, hands in to the chest), sculling at the
+/// sides while treading water. Wrist targets from each shoulder in the
+/// chest's frame, through the same IK as the fists.
+fn swim_arms(rig: &mut RigPose, m: &Motion) {
+    let chest = rig.parts[TORSO];
+    let stroke = (m.speed / 0.6).clamp(0.0, 1.0) as f32;
+    // One stroke per two of the controller's "steps" (half turns).
+    let t = (m.phase.rem_euclid(std::f64::consts::TAU) / std::f64::consts::TAU) as f32;
+    let scull = (m.time as f32 * 4.0).sin();
+    for (side, (ua, fa, ha)) in [(-1.0f32, (UARM_R, FARM_R, HAND_R)), (1.0, (UARM_L, FARM_L, HAND_L))] {
+        let reach = Vec3::new(-side * 0.08, -0.02, 0.50);
+        let sweep = Vec3::new(side * 0.36, -0.08, 0.20);
+        let tuck = Vec3::new(-side * 0.07, -0.16, 0.16);
+        // reach -> sweep (0..0.4), sweep -> tuck (0.4..0.7), tuck -> reach (0.7..1)
+        let swim = if t < 0.4 {
+            reach.lerp(sweep, smooth01(t / 0.4))
+        } else if t < 0.7 {
+            sweep.lerp(tuck, smooth01((t - 0.4) / 0.3))
+        } else {
+            tuck.lerp(reach, smooth01((t - 0.7) / 0.3))
+        };
+        let tread = Vec3::new(side * (0.30 + 0.06 * scull), -0.30, 0.18 + 0.08 * scull * side);
+        let d = tread.lerp(swim, stroke);
+        let shoulder = Vec3::new(side * SHOULDER_X, SHOULDER_DY, 0.0);
+        let (out, swing, elbow) = arm_to(d, side);
+        rig.parts[ua] = chest * at(shoulder.x, shoulder.y, shoulder.z) * rz(side * out) * rx(swing);
+        rig.parts[fa] = rig.parts[ua] * at(0.0, -UPPER_ARM, 0.0) * rx(elbow);
+        rig.parts[ha] = rig.parts[fa] * at(0.0, -FOREARM, 0.0) * rx(-0.08);
+    }
+}
+
+fn smooth01(x: f32) -> f32 {
+    let x = if x.is_finite() { x.clamp(0.0, 1.0) } else { 0.0 };
+    x * x * (3.0 - 2.0 * x)
 }
 
 /// How far short of the grip the wrist stops: the hand closes round it.
