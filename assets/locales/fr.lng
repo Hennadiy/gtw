@@ -1377,7 +1377,8 @@ save.resumed_flying = "Reprise en vol"
 save.resume_failed = "La partie enregistrée n’a pas pu être reprise"
 
 # ---- armes au sol (à pied)
-arms.unarmed = "Mains nues"
+arms.fists = "Poings"
+arms.fists_hint = "{0} — {1} frapper · {2} garde"
 arms.rifle = "Fusil"
 arms.bazooka = "Lance-roquettes"
 arms.reloading = "Rechargement…"

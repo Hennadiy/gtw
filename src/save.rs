@@ -54,7 +54,7 @@ pub struct SaveState {
 }
 
 /// What the player carries: the weapon in hand, each weapon's loaded and
-/// spare rounds (unarmed, rifle, rocket launcher), and the wanted level.
+/// spare rounds (fists, rifle, rocket launcher), and the wanted level.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedArms {
     pub current: String,

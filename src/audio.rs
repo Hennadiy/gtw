@@ -169,6 +169,9 @@ pub enum Event {
     DryFire(f32),
     /// ammunition or a first-aid kit picked up (gain)
     Pickup(f32),
+    /// a punch: the swing's whoosh, and a meaty thud when it lands on
+    /// someone (`flesh`) or a dull knock on anything else (`hit`)
+    Punch { hit: bool, flesh: bool, gain: f32, pan: f32 },
     /// a stroke through the water while swimming (gain, pan)
     Stroke { gain: f32, pan: f32 },
 }
@@ -2046,6 +2049,23 @@ impl Synth {
                 };
                 self.push(v);
             }
+            Event::Punch { hit, flesh, gain, pan } => {
+                let g = gain.clamp(0.0, 1.2);
+                if g <= 0.001 {
+                    return;
+                }
+                // The swing, and what it lands on.
+                let (f_flesh, f_knock) = (r.range(95.0, 125.0), r.range(140.0, 190.0));
+                let swing = Voice::new(0.22, pan, Bus::Ground).noise(1500.0, 600.0, 0.6, 0.16 * g, 0.12);
+                self.push(swing);
+                if flesh {
+                    let v = Voice::new(0.2, pan, Bus::Ground).delay(0.05).strike(0.35 * g).tone(f_flesh, 60.0, 0.5 * g, 0.045).noise(1300.0, 500.0, 0.9, 0.55 * g, 0.035);
+                    self.push(v);
+                } else if hit {
+                    let v = Voice::new(0.15, pan, Bus::Ground).delay(0.05).tone(f_knock, 80.0, 0.3 * g, 0.03).noise(2400.0, 900.0, 0.8, 0.25 * g, 0.025);
+                    self.push(v);
+                }
+            }
             Event::Stroke { gain, pan } => {
                 let g = gain.clamp(0.0, 1.2);
                 if g <= 0.001 {
@@ -2428,7 +2448,7 @@ mod tests {
         p.warn = Warn { stall: 1.0, pull_up: true, overspeed: 1.0, gear: true, ..Default::default() };
         for cabin in [0.0, 1.0] {
             p.cabin = cabin;
-            let ev = [Event::Boom(2.0), Event::Snap(2.0), Event::Bump(3.0), Event::Touch(8.0), Event::Clunk(1.0), Event::Crunch(2.0), Event::Splash(2.0), Event::Thunder { delay: 0.0, near: 100.0, far: 4000.0, power: 2.0, pan: 1.0 }, Event::Footstep { surface: Surface::Asphalt, gain: 1.0, pan: -0.5 }, Event::Scrape(2.0), Event::Horn(2.0), Event::Crash(2.0), Event::Chute(2.0), Event::Gunshot { gain: 1.5, pan: 0.2, near: 1.0 }, Event::RocketLaunch { gain: 1.5, pan: -0.2 }, Event::BulletHit { metal: true, gain: 1.2, pan: 0.0 }, Event::BulletHit { metal: false, gain: 1.2, pan: 0.0 }, Event::Reload(1.5), Event::DryFire(1.5), Event::Pickup(1.5)];
+            let ev = [Event::Boom(2.0), Event::Snap(2.0), Event::Bump(3.0), Event::Touch(8.0), Event::Clunk(1.0), Event::Crunch(2.0), Event::Splash(2.0), Event::Thunder { delay: 0.0, near: 100.0, far: 4000.0, power: 2.0, pan: 1.0 }, Event::Footstep { surface: Surface::Asphalt, gain: 1.0, pan: -0.5 }, Event::Scrape(2.0), Event::Horn(2.0), Event::Crash(2.0), Event::Chute(2.0), Event::Gunshot { gain: 1.5, pan: 0.2, near: 1.0 }, Event::RocketLaunch { gain: 1.5, pan: -0.2 }, Event::BulletHit { metal: true, gain: 1.2, pan: 0.0 }, Event::BulletHit { metal: false, gain: 1.2, pan: 0.0 }, Event::Reload(1.5), Event::DryFire(1.5), Event::Pickup(1.5), Event::Punch { hit: true, flesh: true, gain: 1.2, pan: 0.3 }, Event::Stroke { gain: 1.2, pan: -0.3 }];
             let x = render(p, &ev, 1.5);
             assert!(x.iter().all(|s| s[0].is_finite() && s[1].is_finite() && s[0].abs() <= 1.0 && s[1].abs() <= 1.0));
         }
@@ -2508,6 +2528,8 @@ mod tests {
             Event::BulletHit { metal: false, gain: 1.0, pan: 0.0 },
             Event::DryFire(1.0),
             Event::Scrape(1.0),
+            Event::Punch { hit: true, flesh: true, gain: 1.0, pan: 0.0 },
+            Event::Stroke { gain: 1.0, pan: 0.0 },
         ]);
         let x: Vec<[f32; 2]> = (0..RATE / 2).map(|_| [s.next().unwrap(), s.next().unwrap()]).collect();
         rms(&x)

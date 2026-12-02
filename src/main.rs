@@ -4474,14 +4474,14 @@ impl Game {
     }
 
     fn foot_controls(&self) -> character::CharacterControls {
-        let c = self.unarmed_controls();
+        let c = self.free_controls();
         if self.shooter_mode() {
             return self.shooter_controls(c);
         }
         c
     }
 
-    fn unarmed_controls(&self) -> character::CharacterControls {
+    fn free_controls(&self) -> character::CharacterControls {
         let k = |id: &str| self.foot_key_down(id);
         // The pad's left stick walks: pushed forward (the flight axis reads
         // nose down) is forward, and right is right.
@@ -8010,11 +8010,14 @@ impl Game {
             } else if shooter {
                 // Over the right shoulder, looking where the crosshair is: the
                 // view's pitch is the aim's. Pulled in when a wall is in the way.
+                // With the fists and no fight on, the same mouse view from
+                // further back, the body nearer the middle as it runs about.
                 let pitch = self.cam_pitch.clamp(-1.2, 1.2);
                 let look = (ahead * pitch.cos() + up * pitch.sin()).normalize();
                 let right = up.cross(ahead).normalize_or_zero() * -1.0;
-                let target = eye + up * 0.1 + right * (0.62 + 0.06 * zoom as f64);
-                let back = 2.5 - 1.25 * zoom as f64;
+                let free = (1.0 - self.arms.raise as f64).clamp(0.0, 1.0) * if self.arms.arsenal.armed() { 0.0 } else { 1.0 };
+                let target = eye + up * (0.1 + 0.25 * free) + right * ((0.62 + 0.06 * zoom as f64) * (1.0 - 0.6 * free));
+                let back = 2.5 - 1.25 * zoom as f64 + 1.3 * free;
                 let mut chosen = None;
                 for k in [1.0, 0.8, 0.6, 0.42, 0.28, 0.15] {
                     let p = target - look * (back * k);

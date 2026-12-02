@@ -98,12 +98,12 @@ All bindings can be customized in **Settings → Controls**, which has separate 
 | Jump | `Space` |
 | Get in / interact | `E` |
 | First / third person | `V` |
-| Next weapon (unarmed, rifle, rocket launcher) | `X` or mouse wheel |
-| Fire | `F` or left mouse button |
-| Aim (hold) | `Q` or right mouse button |
+| Next weapon (fists, rifle, rocket launcher) | `X` or mouse wheel |
+| Fire / punch | `F` or left mouse button |
+| Aim / guard (hold) | `Q` or right mouse button |
 | Reload | `Z` |
 
-With a weapon in hand, the mouse turns the view and the body follows it, and `A`/`D` step sideways.
+On foot the mouse always turns the view and `W`/`A`/`S`/`D` move relative to it. You are never unarmed: with nothing else in hand you punch. With a firearm (or while aiming) the body faces the view and `A`/`D` step sideways. Walk or drive into deep water and you swim; head for a low bank to climb out.
 
 ### In a car
 

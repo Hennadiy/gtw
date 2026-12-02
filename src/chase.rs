@@ -544,7 +544,7 @@ impl Game {
         for w in [crate::arms::Weapon::Rifle, crate::arms::Weapon::Bazooka] {
             self.arms.arsenal.reserve[w.index()] = 0;
         }
-        self.arms.arsenal.select(crate::arms::Weapon::Unarmed);
+        self.arms.arsenal.select(crate::arms::Weapon::Fists);
         self.law.wanted.clear();
         self.law.force.clear();
         let at = self.character.pos;
@@ -674,7 +674,7 @@ impl Game {
             let forward = c.forward();
             let left = up.cross(forward).normalize_or_zero();
             let armed = police::shoots(self.law.wanted.stars()) || o.raise > 0.05;
-            let aim = armed.then_some(avatar::Aim { weapon: avatar::Held::Rifle, pitch: o.pitch, raise: o.raise });
+            let aim = armed.then_some(avatar::Aim { weapon: avatar::Held::Rifle, pitch: o.pitch, raise: o.raise, punch: 0.0 });
             let motion = avatar::Motion { phase: c.gait_phase(), speed: c.speed(), forward: c.vel.dot(forward), side: c.vel.dot(left), vertical: c.vel.dot(up), air: c.air, time: self.real + o.id as f64 * 0.7, aim, ..Default::default() };
             let rig = avatar::pose(&motion);
             avatar::instances(cam, c.pos, c.yaw, &rig, police::STYLE, insts);

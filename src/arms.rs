@@ -1,5 +1,6 @@
-//! Ground weapons: the rifle and the rocket launcher the player carries on
-//! foot, the rockets in flight, and the burning wrecks they leave.
+//! Ground weapons: the fists, the rifle and the rocket launcher the player
+//! carries on foot, the rockets in flight, and the burning wrecks they leave.
+//! The player always has a weapon: with nothing else in hand, the fists.
 //!
 //! This module is the model only: magazines, the rate of fire and reloading
 //! ([`Arsenal`]), the shot's path through the world ([`cast`]), a rocket's
@@ -25,40 +26,44 @@ use crate::render::MeshVertex;
 use glam::{DQuat, DVec3, Vec3};
 use std::sync::OnceLock;
 
-/// What the player has in hand.
+/// What the player has in hand. There is always something: the fists.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Weapon {
     #[default]
-    Unarmed,
+    Fists,
     Rifle,
     Bazooka,
 }
 
 impl Weapon {
-    pub const ALL: [Weapon; 3] = [Weapon::Unarmed, Weapon::Rifle, Weapon::Bazooka];
+    pub const ALL: [Weapon; 3] = [Weapon::Fists, Weapon::Rifle, Weapon::Bazooka];
 
     pub fn index(self) -> usize {
         match self {
-            Weapon::Unarmed => 0,
+            Weapon::Fists => 0,
             Weapon::Rifle => 1,
             Weapon::Bazooka => 2,
         }
     }
 
-    /// The name in the save file.
+    /// The name in the save file. (The fists keep the name the bare hands
+    /// had before they could punch, so saves stay readable both ways.)
     pub fn code(self) -> &'static str {
         match self {
-            Weapon::Unarmed => "unarmed",
+            Weapon::Fists => "unarmed",
             Weapon::Rifle => "rifle",
             Weapon::Bazooka => "bazooka",
         }
     }
 
     pub fn parse(s: &str) -> Option<Weapon> {
+        if s == "fists" {
+            return Some(Weapon::Fists);
+        }
         Weapon::ALL.into_iter().find(|w| w.code() == s)
     }
 
-    /// The next one in the cycle: unarmed, rifle, rocket launcher, unarmed.
+    /// The next one in the cycle: fists, rifle, rocket launcher, fists.
     pub fn next(self) -> Weapon {
         Weapon::ALL[(self.index() + 1) % Weapon::ALL.len()]
     }
@@ -69,7 +74,7 @@ impl Weapon {
 
     pub fn spec(self) -> Option<&'static Spec> {
         match self {
-            Weapon::Unarmed => None,
+            Weapon::Fists => None,
             Weapon::Rifle => Some(&RIFLE),
             Weapon::Bazooka => Some(&BAZOOKA),
         }
@@ -138,6 +143,15 @@ pub const BAZOOKA: Spec = Spec {
     bloom_max: 0.0,
     recoil: 0.06,
 };
+
+/// The fists: a jab every `PUNCH_INTERVAL` seconds while fire is held, with
+/// `PUNCH_REACH` metres of reach from the chest. A jab takes `PUNCH_DAMAGE`
+/// hit points from a person (five put someone down for good) and
+/// `PUNCH_CAR` from a car, which is mostly for the noise.
+pub const PUNCH_INTERVAL: f64 = 0.42;
+pub const PUNCH_REACH: f64 = 1.35;
+pub const PUNCH_DAMAGE: f32 = 22.0;
+pub const PUNCH_CAR: f32 = 0.5;
 
 /// The rocket's speed off the launcher (m/s) and how long it flies before it
 /// self-destructs (s).
@@ -208,10 +222,10 @@ impl Default for Arsenal {
 }
 
 impl Arsenal {
-    /// A fresh start: both weapons loaded, the starting spare rounds, unarmed.
+    /// A fresh start: both weapons loaded, the starting spare rounds, fists.
     pub fn new() -> Self {
         Self {
-            current: Weapon::Unarmed,
+            current: Weapon::Fists,
             mag: [0, RIFLE.mag, BAZOOKA.mag],
             reserve: [0, RIFLE.reserve_start, BAZOOKA.reserve_start],
             cooldown: 0.0,
@@ -234,8 +248,9 @@ impl Arsenal {
         a
     }
 
+    /// A firearm in hand (not the fists): rounds, reloads and the crosshair.
     pub fn armed(&self) -> bool {
-        self.current != Weapon::Unarmed
+        self.current != Weapon::Fists
     }
 
     pub fn reloading(&self) -> bool {
@@ -253,9 +268,11 @@ impl Arsenal {
         if w == self.current {
             return false;
         }
+        // (a jab's recovery does not hold up drawing a firearm)
+        let from_fists = self.current == Weapon::Fists;
         self.current = w;
         self.reload_left = 0.0;
-        self.cooldown = self.cooldown.max(0.25);
+        self.cooldown = if from_fists { 0.25 } else { self.cooldown.max(0.25) };
         self.bloom = 0.0;
         true
     }
@@ -293,6 +310,13 @@ impl Arsenal {
         self.since_shot += dt;
         self.cooldown -= dt;
         let Some(s) = self.current.spec() else {
+            // The fists: a jab on the press, then one each interval while held.
+            if self.current == Weapon::Fists && trigger && self.cooldown <= 0.0 {
+                self.cooldown = PUNCH_INTERVAL;
+                self.since_shot = 0.0;
+                events.push(ArmsEvent::Fired(Weapon::Fists));
+                return 1;
+            }
             self.cooldown = self.cooldown.max(0.0);
             return 0;
         };
@@ -1084,7 +1108,9 @@ mod tests {
     fn the_rifle_fires_at_its_rate_empties_and_reloads_itself() {
         let mut a = Arsenal::new();
         let mut ev = Vec::new();
-        assert_eq!(a.step(0.016, true, &mut ev), 0, "unarmed fires nothing");
+        // The fists throw a jab, which uses no rounds.
+        assert_eq!(a.step(0.016, true, &mut ev), 1, "the fists jab");
+        ev.clear();
         a.select(Weapon::Rifle);
         // One second of fire from a full magazine.
         let mut shots = 0;
@@ -1142,10 +1168,33 @@ mod tests {
         assert!(a.reload(&mut ev));
         assert_eq!(a.cycle(true), Weapon::Bazooka);
         assert!(!a.reloading());
-        assert_eq!(a.cycle(true), Weapon::Unarmed);
+        assert_eq!(a.cycle(true), Weapon::Fists);
         assert_eq!(a.cycle(true), Weapon::Rifle);
         assert_eq!(a.mag[1], left);
-        assert_eq!(a.cycle(false), Weapon::Unarmed);
+        assert_eq!(a.cycle(false), Weapon::Fists);
+    }
+
+    #[test]
+    fn the_fists_are_always_in_hand_and_jab_at_their_own_pace() {
+        let mut a = Arsenal::new();
+        assert_eq!(a.current, Weapon::Fists, "a fresh start has the fists");
+        assert!(!a.armed(), "the fists are not a firearm");
+        let mut ev = Vec::new();
+        // One jab on the press, then one per interval while it is held.
+        let mut jabs = 0;
+        for _ in 0..60 {
+            jabs += a.step(1.0 / 60.0, true, &mut ev);
+        }
+        assert_eq!(jabs, 3, "a second of held fire throws three jabs");
+        assert!(ev.iter().all(|e| *e == ArmsEvent::Fired(Weapon::Fists)));
+        // No rounds, no reloads, never dry.
+        assert!(!a.reload(&mut ev));
+        assert!(!ev.iter().any(|e| matches!(e, ArmsEvent::Dry(_) | ArmsEvent::ReloadStart(_))));
+        // Saved as the bare hands always were.
+        assert_eq!(Weapon::Fists.code(), "unarmed");
+        assert_eq!(Weapon::parse("unarmed"), Some(Weapon::Fists));
+        assert_eq!(Weapon::parse("fists"), Some(Weapon::Fists));
+        assert_eq!(Weapon::parse(Weapon::Fists.code()), Some(Weapon::Fists));
     }
 
     #[test]

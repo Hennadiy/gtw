@@ -1425,7 +1425,8 @@ text.livery.aeroclub = "Aéroclub"
 text.livery.racing_green = "Racing green"
 
 # ---- ground weapons (on foot)
-arms.unarmed = "Unarmed"
+arms.fists = "Fists"
+arms.fists_hint = "{0} — {1} punch · {2} guard"
 arms.rifle = "Rifle"
 arms.bazooka = "Rocket launcher"
 arms.reloading = "Reloading…"

@@ -190,14 +190,20 @@ pub struct Aim {
     pub weapon: Held,
     /// Up (+) or down (-) from level (rad).
     pub pitch: f32,
-    /// 0 carried low and ready .. 1 shouldered and aimed.
+    /// 0 carried low and ready .. 1 shouldered and aimed. With the fists:
+    /// 0 arms swinging as they walk .. 1 the guard up.
     pub raise: f32,
+    /// The fists only: a jab's reach, 0 (in the guard) .. 1 (arm out);
+    /// positive with the right hand, negative with the left.
+    pub punch: f32,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Held {
     Rifle,
     Launcher,
+    /// Bare hands: a boxer's guard and jabs, no weapon to draw.
+    Fists,
 }
 
 /// A rigid pose: one local transform per part, relative to the body's feet
@@ -1325,9 +1331,41 @@ pub fn pose(m: &Motion) -> RigPose {
         return rig;
     }
     if let Some(aim) = m.aim.filter(|_| fall + chute < 0.01) {
-        hold(&mut rig, &aim);
+        if aim.weapon == Held::Fists {
+            fists(&mut rig, &aim);
+        } else {
+            hold(&mut rig, &aim);
+        }
     }
     rig
+}
+
+/// The fists: both hands come up into a guard in front of the chin, and a
+/// jab drives one of them straight out, the chest turning behind it.
+/// Wrist targets are from each shoulder, in the chest's frame (x left, y
+/// up, z forward), placed with the same two-bone IK as a held weapon.
+fn fists(rig: &mut RigPose, aim: &Aim) {
+    let g = smooth01(aim.raise);
+    let punch = if aim.punch.is_finite() { aim.punch.clamp(-1.0, 1.0) } else { 0.0 };
+    if g <= 0.001 && punch == 0.0 {
+        return;
+    }
+    // A right jab brings the right shoulder forward (and a left one the left).
+    let chest = rig.parts[TORSO] * ry(0.32 * punch * g.max(0.5));
+    rig.parts[TORSO] = chest;
+    for (side, (ua, fa, ha)) in [(-1.0f32, (UARM_R, FARM_R, HAND_R)), (1.0, (UARM_L, FARM_L, HAND_L))] {
+        // (side: -1 is the right arm, whose shoulder is at -x)
+        let ext = smooth01(if side < 0.0 { punch.max(0.0) } else { (-punch).max(0.0) });
+        let hang = Vec3::new(side * 0.04, -0.50, 0.06);
+        let guard = Vec3::new(-side * 0.09, -0.10, 0.26);
+        let jab = Vec3::new(-side * 0.15, 0.0, 0.58);
+        let d = hang.lerp(guard, g).lerp(jab, ext);
+        let shoulder = Vec3::new(side * SHOULDER_X, SHOULDER_DY, 0.0);
+        let (out, swing, elbow) = arm_to(d, side);
+        rig.parts[ua] = chest * at(shoulder.x, shoulder.y, shoulder.z) * rz(side * out) * rx(swing);
+        rig.parts[fa] = rig.parts[ua] * at(0.0, -UPPER_ARM, 0.0) * rx(elbow);
+        rig.parts[ha] = rig.parts[fa] * at(0.0, -FOREARM, 0.0) * rx(-0.08);
+    }
 }
 
 /// The arms in the water: a breaststroke while swimming (reach forward
@@ -1395,6 +1433,8 @@ fn aim_layout(aim: &Aim) -> (Vec3, Mat4, Mat4, f32, Vec3, Vec3) {
             let pitch = mix(-0.22, p, r);
             (Vec3::new(-0.15, 0.47, -0.02), rx(-pitch), Mat4::IDENTITY, mix(-0.15, -0.3, r), arms::LAUNCHER_GRIP, arms::LAUNCHER_FORE)
         }
+        // Nothing is held: the mount is the right fist's guard, level.
+        Held::Fists => (Vec3::new(-0.10, 0.28, 0.26), rx(-p), Mat4::IDENTITY, 0.0, Vec3::ZERO, Vec3::ZERO),
     }
 }
 
@@ -1942,12 +1982,48 @@ mod tests {
     }
 
     #[test]
+    fn the_fists_guard_and_jab_with_alternate_hands() {
+        let fists = |raise: f32, punch: f32| pose(&Motion { aim: Some(Aim { weapon: Held::Fists, pitch: 0.0, raise, punch }), ..standing() });
+        let wrist = |rig: &RigPose, hand: usize| point(rig, hand, Vec3::ZERO);
+        let down = pose(&standing());
+        let guard = fists(1.0, 0.0);
+        assert!(guard.is_finite());
+        for hand in [HAND_L, HAND_R] {
+            assert!(wrist(&guard, hand).y > wrist(&down, hand).y + 0.3, "the guard brings the fists up");
+            assert!(wrist(&guard, hand).z > 0.15, "in front of the body");
+        }
+        let right = fists(1.0, 1.0);
+        let left = fists(1.0, -1.0);
+        assert!(right.is_finite() && left.is_finite());
+        assert!(wrist(&right, HAND_R).z > wrist(&guard, HAND_R).z + 0.2, "a right jab drives the right fist out");
+        assert!(wrist(&left, HAND_L).z > wrist(&guard, HAND_L).z + 0.2, "a left jab drives the left fist out");
+        assert!((wrist(&right, HAND_L) - wrist(&guard, HAND_L)).length() < 0.2, "the other hand stays in the guard");
+        // Arms down and no jab: just walking about, the pose is untouched.
+        assert_eq!(fists(0.0, 0.0).parts[HAND_R], down.parts[HAND_R]);
+    }
+
+    #[test]
+    fn the_swim_strokes_are_finite_and_keep_the_hands_in_reach() {
+        for speed in [0.0, 0.5, 1.3, 2.2] {
+            for k in 0..16 {
+                let m = Motion { speed, forward: speed, phase: k as f64 * 0.4, time: k as f64 * 0.3, swim: 1.0, ..standing() };
+                let rig = pose(&m);
+                assert!(rig.is_finite(), "speed {speed}, phase {k}");
+                for (hand, shoulder) in [(HAND_L, UARM_L), (HAND_R, UARM_R)] {
+                    let d = (point(&rig, hand, Vec3::ZERO) - point(&rig, shoulder, Vec3::ZERO)).length();
+                    assert!(d <= UPPER_ARM + FOREARM + 0.01, "the arm stays in one piece: {d:.2}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn both_hands_hold_the_weapon_and_it_points_where_aimed() {
         use crate::arms;
         for (weapon, grips) in [(Held::Rifle, [arms::RIFLE_GRIP, arms::RIFLE_FORE]), (Held::Launcher, [arms::LAUNCHER_GRIP, arms::LAUNCHER_FORE])] {
             for pitch in [-0.6f32, 0.0, 0.5] {
                 for speed in [0.0, 1.6, 4.5] {
-                    let aim = Aim { weapon, pitch, raise: 1.0 };
+                    let aim = Aim { weapon, pitch, raise: 1.0, punch: 0.0 };
                     let m = Motion { speed, forward: speed, phase: 0.7, aim: Some(aim), ..standing() };
                     let rig = pose(&m);
                     assert!(rig.is_finite());
@@ -1966,8 +2042,8 @@ mod tests {
             }
         }
         // Shouldered, the rifle's sight is at the eye; the launcher rests on the shoulder.
-        let rig = pose(&Motion { aim: Some(Aim { weapon: Held::Rifle, pitch: 0.0, raise: 1.0 }), ..standing() });
-        let sight = weapon_mount(&rig, &Aim { weapon: Held::Rifle, pitch: 0.0, raise: 1.0 }).transform_point3(Vec3::new(0.0, 0.098, 0.0));
+        let rig = pose(&Motion { aim: Some(Aim { weapon: Held::Rifle, pitch: 0.0, raise: 1.0, punch: 0.0 }), ..standing() });
+        let sight = weapon_mount(&rig, &Aim { weapon: Held::Rifle, pitch: 0.0, raise: 1.0, punch: 0.0 }).transform_point3(Vec3::new(0.0, 0.098, 0.0));
         let eye = crate::character::EYE as f32;
         assert!((sight.y - eye).abs() < 0.12, "the sight at {:.2} m, the eye at {eye}", sight.y);
         // Without a weapon the arms are left to the gait.
