@@ -46,8 +46,14 @@ roads, minor streets, footpaths and junctions): downtown, shopping,
 residential, park, industrial or rural. Its `crowd_scale` sets how much of the
 nominal crowd the district fields. `pedestrians::activity(hour, district)`
 gives a 0..1 share through the day; as with traffic, each person has a rank and
-the share thins the far crowd. Someone within 65 m of the camera is always
-drawn, so the player can never bump into an invisible body. Spawned groups of
+the share thins the far crowd. Someone within 65 m of the player is always
+drawn, so the player can never bump into an invisible body; someone already
+drawn stays until 85 m. Whether a person is drawn (`Ped::shown`) is decided in
+`update_crowds` and changes only where the camera cannot see it happen:
+behind it, beyond the crowd's draw distance, on a tile still fading in, or
+just after a jump. People used to be thinned by distance from the camera at
+draw time, so anyone near the 65 m line blinked in and out as the mouse swung
+the camera round the player. Spawned groups of
 two or three make shopping streets and park paths read as social. About a fifth
 of groups gather at junction corners (the nearest thing this map data has to a
 station forecourt or a shopping corner), standing rather than passing through.

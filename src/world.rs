@@ -77,6 +77,13 @@ const FLOOD_REACH: f64 = 3000.0;
 const FLIP_FAR: f64 = 650.0;
 /// ...or beyond this one when it is out of the view (m).
 const FLIP_NEAR: f64 = 45.0;
+/// The crowd's time-of-day thinning spares everyone within this distance of
+/// the player, and lets someone already drawn stay until `CROWD_THIN_FAR`;
+/// people are turned out or in only beyond `CROWD_FLIP_NEAR` from the
+/// camera and out of its view, or beyond the crowd's draw distance (m).
+const CROWD_THIN_NEAR: f64 = 65.0;
+const CROWD_THIN_FAR: f64 = 85.0;
+const CROWD_FLIP_NEAR: f64 = 25.0;
 /// For this long after the focus jumps (a new game, a teleport) cars come
 /// out anywhere, so the streets are full from the first frame (s).
 const TRAFFIC_WARM: f32 = 3.0;
@@ -1813,6 +1820,13 @@ impl World {
         });
         let alarms = std::mem::take(&mut self.crowd_alarms);
         let mut near_people = 0usize;
+        // Who is drawn changes only out of the camera's sight (as traffic).
+        let (cam, fr) = (self.view_cam.unwrap_or(focus), self.frustum.clone());
+        let warm = self.traffic_warm > 0.0;
+        let unseen = |pos: DVec3| {
+            let d = (pos - cam).length();
+            d > pedestrians::DRAW_FAR + 10.0 || (d > CROWD_FLIP_NEAR && fr.as_ref().is_some_and(|f| !f.sphere(pos - cam, 2.0)))
+        };
         for (id, slot) in self.builds.iter_mut() {
             let BSlot::Ready(b) = slot else { continue };
             let edge = ((b.center - focus).length() - b.radius).max(0.0);
@@ -1826,6 +1840,13 @@ impl World {
                     let mut list = pedestrians::spawn(&b.net, seed);
                     let keep = (list.len() as f32 * b.district.crowd_scale()).round() as usize;
                     list.truncate(keep.min(pedestrians::MAX_PER_TILE));
+                    // (they arrive with the tile, so the first choice is free)
+                    let activity = pedestrians::activity(hour, b.district);
+                    let up = b.center.normalize().as_vec3();
+                    for p in &mut list {
+                        let near = pedestrians::pose(&b.net, p, up).is_some_and(|q| (b.center + q.pos.as_dvec3() - focus).length() < CROWD_THIN_NEAR);
+                        p.shown = p.rank <= activity || near;
+                    }
                     b.peds = Some(list);
                 } else {
                     continue;
@@ -1851,10 +1872,23 @@ impl World {
             let focus_local = (focus - b.center).as_vec3();
             let activity = pedestrians::activity(hour, b.district);
             let step_events = pedestrians::step(&b.net, peds, dt, up, &b.cars, &b.parked, local_player, &local_alarms, self.tick ^ id.x ^ (id.y << 7), focus_local);
+            // The time of day thins the crowd beyond arm's reach of the
+            // player (not of the camera, which swings round them), with a
+            // margin so someone on the line does not flick back and forth.
+            let free = warm || b.shown < 1.0;
+            for p in peds.iter_mut() {
+                let Some(q) = pedestrians::pose(&b.net, p, up) else { continue };
+                let pos = b.center + q.pos.as_dvec3();
+                let d = (pos - focus).length();
+                let want = p.rank <= activity || d < if p.shown { CROWD_THIN_FAR } else { CROWD_THIN_NEAR };
+                if want != p.shown && (free || unseen(pos)) {
+                    p.shown = want;
+                }
+            }
             near_people += peds
                 .iter()
                 .filter(|p| {
-                    if p.state == pedestrians::State::Dead || p.rank > activity {
+                    if p.state == pedestrians::State::Dead || !p.shown {
                         return false;
                     }
                     pedestrians::pose(&b.net, p, up).is_some_and(|q| (b.center + q.pos.as_dvec3() - focus).length() < 60.0)
@@ -1892,7 +1926,7 @@ impl World {
     /// Instances for the crowd: the player's 16-piece avatar rig close up, a
     /// single far body out to `DRAW_FAR`, and nothing beyond. The time of day
     /// thins only the far crowd; someone close enough to walk into stays.
-    pub fn pedestrian_instances(&self, cam: DVec3, hour: f32, out: &mut Vec<(u32, Inst)>) -> usize {
+    pub fn pedestrian_instances(&self, cam: DVec3, _hour: f32, out: &mut Vec<(u32, Inst)>) -> usize {
         let start = out.len();
         for id in &self.draw_b {
             let Some(BSlot::Ready(b)) = self.builds.get(id) else { continue };
@@ -1901,15 +1935,14 @@ impl World {
             if d > pedestrians::DRAW_FAR + b.radius {
                 continue;
             }
-            let activity = pedestrians::activity(hour, b.district);
             let up = b.center.normalize().as_vec3();
             for p in peds {
                 let Some(q) = pedestrians::pose(&b.net, p, up) else { continue };
                 let root = b.center + q.pos.as_dvec3();
                 let d2 = (root - cam).length_squared();
-                // A nearby body is always drawn, even at 3 a.m.: it is the one
-                // the player can bump into. Rank only thins the far crowd.
-                if p.rank > activity && d2 > 65.0 * 65.0 {
+                // The time of day thins the far crowd (`Ped::shown`, chosen out
+                // of view in `update_crowds`); a nearby body is always drawn.
+                if !p.shown {
                     continue;
                 }
                 match pedestrians::lod(d2) {

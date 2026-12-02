@@ -245,6 +245,10 @@ pub struct Ped {
     called: bool,
     /// Thrown, knocked down, or lying after a blow.
     tumble: Option<Tumble>,
+    /// Drawn. The time of day thins the far crowd by `rank`, but the world
+    /// only lets someone appear or vanish where the camera cannot see it
+    /// happen (`World::update_crowds`), so nobody blinks in and out of view.
+    pub shown: bool,
 }
 
 /// A body after a blow: its flight, its tumble along the ground, and how it
@@ -562,6 +566,7 @@ pub fn spawn(net: &RoadNet, tile_seed: u32) -> Vec<Ped> {
                 face: None,
                 called: false,
                 tumble: None,
+                shown: true,
             });
             if let Some(p) = out.last_mut() {
                 if idle == false && hash(gs, 18) < 0.2 {
@@ -1821,6 +1826,7 @@ mod tests {
             face: None,
             called: false,
             tumble: None,
+            shown: true,
         }
     }
 
