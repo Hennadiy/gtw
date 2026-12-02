@@ -298,6 +298,11 @@ pub struct Vehicle {
     pub handbrake: bool,
     /// Distance driven this life (m).
     pub distance: f64,
+    /// A patrol car (the police's, or one the player took from them): drawn
+    /// with the light bar, and its horn switches the siren.
+    pub police: bool,
+    /// The siren and the light bar are going (a police car only).
+    pub siren: bool,
     /// Collision box (half width, half length) and drawn size (m).
     extent: [f64; 2],
     length: f64,
@@ -322,7 +327,7 @@ impl Vehicle {
         let yaw = if yaw.is_finite() { yaw } else { 0.0 };
         let cda = drag_area(&tuning);
         let g = cars::player_geom(model);
-        Self { model, colour, pos, vel: DVec3::ZERO, yaw, gear: 1, damage: VehicleDamage::intact(), steer: 0.0, grounded: false, water: false, wheel_spin: 0.0, roll: 0.0, pitch: 0.0, rpm: 0.0, load: 0.0, brake: 0.0, handbrake: false, distance: 0.0, extent: g.half, length: CAR_LEN[model as usize] as f64, width_m: g.half[0] * 2.0, tuning, cda, spawn_grace: 1.0, traffic_cool: 0.0, sunk: 0.0 }
+        Self { model, colour, pos, vel: DVec3::ZERO, yaw, gear: 1, damage: VehicleDamage::intact(), steer: 0.0, grounded: false, water: false, wheel_spin: 0.0, roll: 0.0, pitch: 0.0, rpm: 0.0, load: 0.0, brake: 0.0, handbrake: false, distance: 0.0, police: false, siren: false, extent: g.half, length: CAR_LEN[model as usize] as f64, width_m: g.half[0] * 2.0, tuning, cda, spawn_grace: 1.0, traffic_cool: 0.0, sunk: 0.0 }
     }
 
     /// Length and width for the collision box and the drawn meshes (m).

@@ -16,13 +16,17 @@
 //! | --- | --- | --- |
 //! | 1 | 1 | chase and arrest; no shooting |
 //! | 2 | 2 | arrest if close, shoot if not |
-//! | 3 | 3 | shoot on sight, ram the player's car |
+//! | 3 | 3 | shoot on sight, ram the player's car, fire from the car |
 //! | 4 | 4 | faster, more accurate |
 //! | 5 | 6 | everything they have |
 //!
 //! A car drives at the player when it can see them or is close, and
 //! otherwise follows the road network towards them (or towards where they
-//! were last seen) through [`PoliceWorld::road_guide`]. It backs out when
+//! were last seen) through [`PoliceWorld::road_guide`]. It steers round cars
+//! in its way (`steer_clear`), and each car keeps to its own side of the
+//! player (`flank`) so that several close in from behind and both sides
+//! rather than queueing. From three stars the passenger leans out and fires
+//! at a player in sight from the moving car. It backs out when
 //! stuck. Cars and officers also keep track of whether they are getting any
 //! closer (`stall`): `chase.rs` moves a car that is getting nowhere to a
 //! road nearer the player, and puts an officer stuck on foot back in the
@@ -32,8 +36,12 @@
 //! next to them. When the player drives off, or the stars clear, they run
 //! back and get in.
 //!
-//! Not simulated: cover, flanking or group tactics; police helicopters and
-//! road blocks; officers do not hit bystanders (their shots pass through the
+//! A police car can be stolen (`take_unit`): it leaves the force, anyone
+//! still in it is pulled out, and officers left without a car carry on the
+//! chase on foot.
+//!
+//! Not simulated: cover or tactics on foot; police helicopters and road
+//! blocks; officers do not hit bystanders (their shots pass through the
 //! crowd) and police cars do not hurt pedestrians.
 
 use crate::arms::{self, ShotWorld};
@@ -91,9 +99,29 @@ pub fn units_for(stars: u8) -> usize {
     [0, 1, 2, 3, 4, 6][stars.min(5) as usize]
 }
 
-/// How fast a pursuing car is driven (m/s).
+/// How fast a pursuing car is driven (m/s): 110 km/h at one star, nearly
+/// the patrol sedan's top speed (52 m/s) at five.
 pub fn pursuit_speed(stars: u8) -> f64 {
-    20.0 + 3.5 * stars.min(5) as f64
+    26.0 + 4.5 * stars.min(5) as f64
+}
+
+/// The patrol sedan's top speed (`vehicle::tuning`, model 0), the most a
+/// car left far behind is pushed to.
+pub const TOP_SPEED: f64 = 52.0;
+
+/// A pursuing car's passenger fires from the window within this range (m),
+/// from this many stars.
+pub const DRIVE_BY: f64 = 45.0;
+pub const DRIVE_BY_STARS: u8 = 3;
+
+/// Which side of the player a car closes in on: the first car straight
+/// behind, then one to each side in turn (-1 left, 0 behind, +1 right).
+pub fn flank(slot: u8) -> f64 {
+    match slot % 3 {
+        0 => 0.0,
+        1 => -1.0,
+        _ => 1.0,
+    }
 }
 
 /// Whether officers shoot at this many stars, and whether they still try to
@@ -191,6 +219,13 @@ pub struct Unit {
     /// where they were last seen), and the closest it has been.
     pub stall: f64,
     best: f64,
+    /// Which side of the player it closes in on (`flank`).
+    pub slot: u8,
+    /// The passenger's shooting from the window: seconds to the next round,
+    /// rounds left in the burst, and the burst's aim error.
+    fire_cd: f64,
+    burst: u8,
+    sway: (f64, f64),
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -318,10 +353,11 @@ impl Force {
     /// Put a crewed car down at `pos` facing `yaw`, rolling at `speed`.
     pub fn spawn_unit(&mut self, pos: DVec3, yaw: f64, speed: f64) -> u32 {
         self.next_id += 1;
-        let mut car = Vehicle::spawn(MODEL, COLOUR, pos, yaw);
-        car.vel = car.forward() * speed;
+        let car = patrol_car(pos, yaw, speed);
         let id = self.next_id;
-        self.units.push(Unit { id, car, health: CAR_HEALTH, aboard: CREW, mode: UnitMode::Pursue, stuck: 0.0, stuck_from: pos, reverse: 0.0, rev_steer: 0.0, tries: 0, search: None, search_t: 0.0, mode_t: 0.0, controls: VehicleControls::default(), stall: 0.0, best: f64::MAX });
+        // The next free side: behind first, then left and right.
+        let slot = (0..3u8).find(|s| !self.units.iter().any(|u| u.mode == UnitMode::Pursue && u.slot == *s)).unwrap_or((id % 3) as u8);
+        self.units.push(Unit { id, car, health: CAR_HEALTH, aboard: CREW, mode: UnitMode::Pursue, stuck: 0.0, stuck_from: pos, reverse: 0.0, rev_steer: 0.0, tries: 0, search: None, search_t: 0.0, mode_t: 0.0, controls: VehicleControls::default(), stall: 0.0, best: f64::MAX, slot, fire_cd: 2.0, burst: 3, sway: (0.0, 0.0) });
         id
     }
 
@@ -334,8 +370,7 @@ impl Force {
         if !pos.is_finite() || !yaw.is_finite() {
             return false;
         }
-        let mut car = Vehicle::spawn(MODEL, COLOUR, pos, yaw);
-        car.vel = car.forward() * speed;
+        let mut car = patrol_car(pos, yaw, speed);
         car.damage = u.car.damage;
         u.car = car;
         u.stuck = 0.0;
@@ -359,6 +394,35 @@ impl Force {
         u.aboard = (u.aboard + 1).min(CREW);
         self.officers.remove(i);
         true
+    }
+
+    /// The police car `id` is stolen: it leaves the force with its damage,
+    /// and anyone still aboard is pulled out onto the street beside the
+    /// door `door` (planet frame), staggered, and goes after the thief on
+    /// foot. Returns the car and how many were pulled out.
+    pub fn take_unit<W: WorldQuery>(&mut self, id: u32, door: DVec3, world: &W) -> Option<(Vehicle, u8)> {
+        let i = self.units.iter().position(|u| u.id == id)?;
+        let u = self.units.remove(i);
+        let up = u.car.up();
+        let fwd = u.car.forward();
+        let side = u.car.right() * if (door - u.car.pos).dot(u.car.right()) >= 0.0 { 1.0 } else { -1.0 };
+        for k in 0..u.aboard {
+            // Thrown clear of the door, a step apart, facing the thief.
+            let at = door + side * (0.9 + 0.5 * k as f64) - fwd * (0.8 * k as f64);
+            let at = character::safe_point(world, at).unwrap_or(at);
+            self.next_id += 1;
+            let mut body = Character::spawn(at, bearing(at, door));
+            body.spawn_grace = 1.0;
+            body.vel = side * 2.0 + up * 0.5;
+            let jitter = self.rand();
+            let mut o = new_officer(self.next_id, u.id, body, 1.5 + jitter);
+            o.hit_t = 0.0;
+            self.officers.push(o);
+        }
+        let mut car = u.car;
+        car.police = true;
+        car.siren = false;
+        Some((car, u.aboard))
     }
 
     /// Everyone goes home: every car leaves and the officers get back in.
@@ -418,15 +482,18 @@ impl Force {
         self.step_units(dt, world, wx, q, bodies, events);
         self.step_officers(dt, world, wx, q, events);
         self.step_arrest(dt, q, events);
-        // Recall what is far off, the dead after a while, and units that
-        // left and whose crew is back aboard once well away.
+        // Recall what is far off (from the player, and from where they were
+        // last seen while that is being searched), the dead after a while,
+        // and units that left and whose crew is back aboard once well away.
         let p = q.pos;
-        self.officers.retain(|o| !(o.mode == OfficerMode::Dead && o.dead_t > BODY_TIME) && (o.body.pos - p).length() < RECALL);
+        let search = if q.stars > 0 { q.last_seen } else { None };
+        let near = |at: DVec3| (at - p).length() < RECALL || search.is_some_and(|c| (at - c).length() < RECALL);
+        self.officers.retain(|o| !(o.mode == OfficerMode::Dead && o.dead_t > BODY_TIME) && near(o.body.pos));
         let officers = &self.officers;
         self.units.retain(|u| {
             let d = (u.car.pos - p).length();
             let crew_out = officers.iter().any(|o| o.unit == u.id && o.alive());
-            d < RECALL && !(u.mode == UnitMode::Leave && !crew_out && d > 320.0)
+            near(u.car.pos) && !(u.mode == UnitMode::Leave && !crew_out && d > 320.0)
         });
     }
 
@@ -436,6 +503,23 @@ impl Force {
             let alive_crew = self.officers.iter().filter(|o| o.unit == self.units[k].id && o.alive()).count();
             let r1 = self.rand();
             let r2 = self.rand();
+            let r3 = self.rand();
+            // The world's cars, the other police cars and the player's car are
+            // solid, and what the driver steers round.
+            let pos = self.units[k].car.pos;
+            let id = self.units[k].id;
+            traffic.clear();
+            bodies(pos, 40.0, &mut traffic);
+            for o in &self.units {
+                if o.id != id && (o.car.pos - pos).length() < 40.0 {
+                    traffic.push(unit_body(o));
+                }
+            }
+            if let Some(b) = q.car {
+                if (b.pos - pos).length() < 40.0 {
+                    traffic.push(b);
+                }
+            }
             let u = &mut self.units[k];
             u.mode_t += dt;
             let up = u.car.up();
@@ -444,6 +528,10 @@ impl Force {
             let dist = flat.length();
             // A car with nobody in it and nobody coming back stands where it is.
             let crewless = u.aboard == 0 && alive_crew == 0;
+            // Whether the driver should weave round the cars ahead, and
+            // whether the player's car is one of them (it is the target of a
+            // ram from three stars).
+            let mut weave = None;
             let controls = if crewless {
                 VehicleControls { brake: if u.car.speed().abs() > 0.5 { 1.0 } else { 0.0 }, handbrake: true, ..Default::default() }
             } else {
@@ -464,6 +552,7 @@ impl Force {
                         // Away from the player, along the road if there is one.
                         let away = u.car.pos + (u.car.pos - q.pos).normalize_or(u.car.forward()) * 300.0;
                         let aim = world.road_guide(u.car.pos, u.car.forward(), away, 25.0).unwrap_or(away);
+                        weave = Some(false);
                         drive_toward(&u.car, aim, 14.0)
                     }
                     UnitMode::Pursue => {
@@ -495,26 +584,49 @@ impl Force {
                                 u.search.unwrap_or(centre)
                             };
                             let gd = (goal - u.car.pos).length();
-                            let speed = pursuit_speed(q.stars);
+                            // Left far behind, it is driven harder to catch up.
+                            let behind = ((dist - 90.0) / 150.0).clamp(0.0, 1.0);
+                            let speed = (pursuit_speed(q.stars) * (1.0 + 0.2 * behind)).min(TOP_SPEED);
                             let look = (u.car.speed().abs() * 1.1).clamp(12.0, 32.0);
                             let road = world.road_guide(u.car.pos, u.car.forward(), goal, look);
                             // Straight at the goal when close, in plain view, or
                             // when the road would only lead away from it.
                             let away = road.is_some_and(|a| (a - u.car.pos).normalize_or_zero().dot((goal - u.car.pos).normalize_or_zero()) < -0.1);
                             let direct = gd < 45.0 || ((gd < 160.0 || (away && gd < 260.0)) && clear_line(world, u.car.pos + up * 1.2, goal + up * 1.0)) || (away && gd < 120.0);
+                            let ram = q.in_car() && q.stars >= 3;
                             let (aim, want) = if direct {
                                 // Lead a moving car a little, and ram it at three stars and up.
                                 let lead = if q.seen { q.vel * (gd / 25.0).min(1.2) } else { DVec3::ZERO };
+                                // Close in on its own side of the player: from
+                                // behind, or alongside. Below three stars the
+                                // flankers ride alongside; from three they
+                                // close the gap and hit the side.
+                                let side = flank(u.slot);
+                                let offset = if !q.seen || side == 0.0 {
+                                    DVec3::ZERO
+                                } else if let Some(b) = q.car {
+                                    let (e, n, _) = geo::enu(b.pos);
+                                    let fwd = e * b.yaw.sin() + n * b.yaw.cos();
+                                    let right = fwd.cross(b.pos.normalize()).normalize_or_zero();
+                                    let gap = b.half[0] + u.car.half()[0] + 1.4;
+                                    let width = if ram { gap * ((gd - 7.0) / 25.0).clamp(0.0, 1.0) } else { gap };
+                                    right * side * width
+                                } else {
+                                    // On foot: come in from different directions.
+                                    let across = flat.normalize_or_zero().cross(up);
+                                    across * side * 9.0 * ((gd - DEPLOY) / 40.0).clamp(0.0, 1.0)
+                                };
                                 let want = if q.in_car() {
-                                    if q.stars >= 3 { speed } else { (q.speed() + gd * 0.5).min(speed) }
+                                    if ram { speed } else { (q.speed() + (gd - 6.0).max(0.0) * 0.5).min(speed) }
                                 } else {
                                     // Brake in time to pull up short of them.
                                     (2.0 * 4.5 * (gd - 15.0).max(0.0)).sqrt().clamp(2.5, speed)
                                 };
-                                (goal + lead, want)
+                                (goal + lead + offset, want)
                             } else {
                                 (road.unwrap_or(goal), speed)
                             };
+                            weave = Some(!ram);
                             drive_toward(&u.car, aim, want)
                         }
                     }
@@ -534,6 +646,11 @@ impl Force {
                 u.best = f64::MAX;
                 u.stall = 0.0;
             }
+            // Round the cars in the way.
+            let controls = match weave {
+                Some(avoid_player) => steer_clear(&u.car, controls, &traffic, avoid_player),
+                None => controls,
+            };
             // Stuck against something (pushing on but getting nowhere): back
             // out with the wheel the other way, then try again.
             let mut c = controls;
@@ -563,21 +680,34 @@ impl Force {
                 u.stuck_from = u.car.pos;
             }
             u.controls = c;
-            // The world's cars, the other police cars and the player's car are solid.
-            let pos = u.car.pos;
-            let id = u.id;
-            bodies(pos, 24.0, &mut traffic);
-            for o in &self.units {
-                if o.id != id && (o.car.pos - pos).length() < 30.0 {
-                    traffic.push(unit_body(o));
+            // The passenger fires from the window at a player in sight, from
+            // three stars, in bursts.
+            u.fire_cd -= dt;
+            let target = q.chest();
+            let window = u.car.pos + up * 1.3 + u.car.right() * if (target - u.car.pos).dot(u.car.right()) >= 0.0 { 0.95 } else { -0.95 };
+            let drive_by = u.mode == UnitMode::Pursue && u.aboard >= 2 && q.stars >= DRIVE_BY_STARS && q.seen && dist < DRIVE_BY && dist > 4.0;
+            if !drive_by {
+                u.fire_cd = u.fire_cd.max(0.8);
+                u.burst = 3;
+            } else if u.fire_cd <= 0.0 && clear_line(world, window, target) {
+                if u.burst == 3 {
+                    u.sway = ((r2 - 0.5) * 2.0, (r3 - 0.5) * 2.0);
+                }
+                let aim = (target - window).normalize_or(u.car.forward());
+                // Harder from a moving car: half as wide again.
+                let rel = (u.car.vel - q.vel).length();
+                let cone = spread(dist, rel, q.stars) * 1.5;
+                let (e, n, _) = geo::enu(window);
+                let off = (e * u.sway.0 + n * u.sway.1 + up * (r1 - 0.5)) * cone;
+                events.push(PoliceEvent::Shot { officer: 0, from: window + aim * 0.4, dir: (aim + off).normalize_or(aim) });
+                u.burst -= 1;
+                if u.burst == 0 {
+                    u.burst = 3;
+                    u.fire_cd = 1.8 + r3 * 1.4;
+                } else {
+                    u.fire_cd = 0.18;
                 }
             }
-            if let Some(b) = q.car {
-                if (b.pos - pos).length() < 30.0 {
-                    traffic.push(b);
-                }
-            }
-            let u = &mut self.units[k];
             let s = u.car.step(dt, &c, world, wx, &traffic);
             let mut shoves = Vec::new();
             for h in &s.traffic_hits {
@@ -610,7 +740,7 @@ impl Force {
                 let mut body = Character::spawn(at, yaw);
                 body.spawn_grace = 1.0;
                 let jitter = self.rand();
-                self.officers.push(Officer { id: self.next_id, unit, body, health: OFFICER_HEALTH, mode: OfficerMode::Chase, fire_cd: 1.2 + jitter, burst: 3, pitch: 0.0, raise: 0.0, hit_t: 9.0, dead_t: 0.0, lie: (0.0, 0.0, false), strafe: 0.0, strafe_t: 0.0, sway: (0.0, 0.0), stall: 0.0, best: f64::MAX });
+                self.officers.push(new_officer(self.next_id, unit, body, 1.2 + jitter));
             }
             if let Some(u) = self.unit_mut(unit) {
                 u.aboard = 0;
@@ -635,8 +765,10 @@ impl Force {
             // Decide what to do.
             let was = o.mode;
             // Back to the car when the stars are gone, or the player has
-            // driven off or outrun them on foot.
-            let board = q.stars == 0 || unit_pos.is_none() || (q.in_car() && dist > REBOARD) || dist > REBOARD * 2.0 || (!q.seen && dist > REBOARD);
+            // driven off or outrun them on foot. Officers whose car was
+            // stolen or destroyed carry on on foot, and stand down where
+            // they are once the stars clear (the game recalls them).
+            let board = q.stars == 0 || (unit_pos.is_some() && ((q.in_car() && dist > REBOARD) || dist > REBOARD * 2.0 || (!q.seen && dist > REBOARD)));
             if board {
                 o.mode = OfficerMode::Board;
             } else if o.mode == OfficerMode::Board {
@@ -655,17 +787,19 @@ impl Force {
             let mut face = None;
             match o.mode {
                 OfficerMode::Board => {
-                    let Some((car, right)) = unit_pos else { continue };
-                    let door = car + right * if (pos - car).dot(right) >= 0.0 { 1.4 } else { -1.4 };
-                    let d = (door - pos).length();
-                    if d < 2.2 {
-                        // In.
-                        o.health = -1.0;
-                    } else {
-                        c.forward = 1.0;
-                        c.sprint = d > 8.0;
-                        c.heading = Some(bearing(pos, door));
+                    if let Some((car, right)) = unit_pos {
+                        let door = car + right * if (pos - car).dot(right) >= 0.0 { 1.4 } else { -1.4 };
+                        let d = (door - pos).length();
+                        if d < 2.2 {
+                            // In.
+                            o.health = -1.0;
+                        } else {
+                            c.forward = 1.0;
+                            c.sprint = d > 8.0;
+                            c.heading = Some(bearing(pos, door));
+                        }
                     }
+                    o.raise = (o.raise - dt as f32 * 3.0).max(0.0);
                 }
                 OfficerMode::Chase => {
                     let goal = if q.seen || dist < SENSE { q.pos } else { q.last_seen.unwrap_or(q.pos) };
@@ -771,7 +905,7 @@ impl Force {
         });
         for id in boarded {
             if let Some(u) = self.unit_mut(id) {
-                u.aboard += 1;
+                u.aboard = (u.aboard + 1).min(CREW);
             }
         }
         // Keep the living apart.
@@ -923,6 +1057,79 @@ impl Force {
         }
         best
     }
+}
+
+/// A patrol car at `pos` facing `yaw`, rolling at `speed`: the sedan in
+/// police white, with its light bar.
+fn patrol_car(pos: DVec3, yaw: f64, speed: f64) -> Vehicle {
+    let mut car = Vehicle::spawn(MODEL, COLOUR, pos, yaw);
+    car.vel = car.forward() * speed;
+    car.police = true;
+    car
+}
+
+/// An officer on foot, `id`, from car `unit`, first firing after `fire_cd`.
+fn new_officer(id: u32, unit: u32, body: Character, fire_cd: f64) -> Officer {
+    Officer { id, unit, body, health: OFFICER_HEALTH, mode: OfficerMode::Chase, fire_cd, burst: 3, pitch: 0.0, raise: 0.0, hit_t: 9.0, dead_t: 0.0, lie: (0.0, 0.0, false), strafe: 0.0, strafe_t: 0.0, sway: (0.0, 0.0), stall: 0.0, best: f64::MAX }
+}
+
+/// Weave round the cars ahead: the nearest one in the car's path, within a
+/// couple of seconds and closing, has the wheel turned away from it (to the
+/// side the driver wanted anyway when that is clear), and the throttle eased
+/// if it is too close to get round. `avoid_player` counts the player's car
+/// as an obstacle (it is the target of a ram otherwise).
+pub fn steer_clear(car: &Vehicle, c: VehicleControls, obstacles: &[TrafficBody], avoid_player: bool) -> VehicleControls {
+    let v = car.longitudinal();
+    if v < 2.0 {
+        return c;
+    }
+    let fwd = car.forward();
+    let right = car.right();
+    let half = car.half();
+    let look = (v * 1.8).clamp(10.0, 45.0);
+    // The nearest blocker: how far ahead, its offset across, how far apart
+    // the two must pass, and where it is.
+    let mut best: Option<(f64, f64, f64, DVec3)> = None;
+    for b in obstacles {
+        if b.kind == TrafficKind::Player && !avoid_player {
+            continue;
+        }
+        let d = b.pos - car.pos;
+        let along = d.dot(fwd);
+        let across = d.dot(right);
+        let (e, n, _) = geo::enu(b.pos);
+        let bf = e * b.yaw.sin() + n * b.yaw.cos();
+        // How far its box reaches across our path, whatever way it faces.
+        let reach = b.half[0] * bf.dot(fwd).abs() + b.half[1] * bf.dot(right).abs();
+        let clear = half[0] + reach + 0.7;
+        if along < half[1] || along > look + b.half[1] || across.abs() > clear {
+            continue;
+        }
+        // Moving away as fast as us (a car ahead in the same lane at speed) is no block.
+        let closing = (car.vel - b.velocity).dot(fwd);
+        if closing < 1.5 && along > half[1] + 6.0 {
+            continue;
+        }
+        if best.is_none_or(|(a, _, _, _)| along < a) {
+            best = Some((along, across, clear, b.pos));
+        }
+    }
+    let Some((along, across, clear, at)) = best else { return c };
+    // Pass on the side the driver is already heading for, unless the
+    // blocker sits on that side.
+    let want = if c.steer.abs() > 0.1 { c.steer.signum() } else if across >= 0.0 { -1.0 } else { 1.0 };
+    let dir = if across.abs() < clear * 0.35 || across.signum() != want { want } else { -across.signum() };
+    // Aim beside it, with room to spare; the nearer it is, the more that
+    // aim wins over where the driver was going.
+    let pass = at + right * (dir * (clear + 0.6)) - car.pos;
+    let ang = pass.dot(right).atan2(pass.dot(fwd));
+    let urgency = (1.0 - (along - half[1]) / look).clamp(0.0, 1.0);
+    let w = (0.6 + urgency).min(1.0);
+    let steer = (c.steer * (1.0 - w) + (ang * 2.5).clamp(-1.0, 1.0) * w).clamp(-1.0, 1.0);
+    // Too close to swerve at this speed: ease off.
+    let gap = along - half[1];
+    let tight = gap < v * 0.6;
+    VehicleControls { steer, throttle: if tight { c.throttle * 0.3 } else { c.throttle }, brake: if tight && gap < v * 0.35 { c.brake.max(0.4) } else { c.brake }, handbrake: false }
 }
 
 /// A police car as a solid box (`TrafficKind::Police`, the unit id in `index`).
@@ -1315,6 +1522,150 @@ mod tests {
         assert!(slow.is_empty(), "a crawl does nothing");
         let hits = f.run_over(o.body.pos, 0.0, half, north * 15.0);
         assert!(hits.iter().any(|(id, dmg, killed)| *id == o.id && *dmg > 100.0 && *killed), "a fast car kills: {hits:?}");
+    }
+
+    fn parked(pos: DVec3, yaw: f64) -> TrafficBody {
+        TrafficBody { kind: TrafficKind::Parked, tile: TileId::new(0, 0, 0), index: 0, model: 0, colour: [0.5; 3], pos, yaw, half: crate::cars::player_geom(0).half, velocity: DVec3::ZERO }
+    }
+
+    #[test]
+    fn a_stolen_police_car_leaves_the_force_and_its_crew_chases_on_foot() {
+        let w = Flat { wall: None };
+        let mut f = Force::new(43);
+        let id = f.spawn_unit(at(0.0, -10.0), 0.0, 0.0);
+        let half = f.unit(id).unwrap().car.half();
+        let door = at(-(half[0] + 0.7), -10.0);
+        let (car, pulled) = f.take_unit(id, door, &w).expect("the car is there to take");
+        assert!(car.police && !car.siren, "it keeps its light bar");
+        assert_eq!(pulled, CREW, "both officers pulled out");
+        assert!(f.units.is_empty(), "no longer a police unit");
+        assert_eq!(f.officers.len(), CREW as usize);
+        for o in &f.officers {
+            assert!((o.body.pos - door).length() < 3.5, "out by the door");
+            assert!(en(o.body.pos).0 < -half[0], "on the thief's side of the car");
+        }
+        // They go after the thief on foot, two stars: not frozen without a car.
+        let mut q = quarry(at(0.0, 40.0), 2);
+        let before: Vec<f64> = f.officers.iter().map(|o| (o.body.pos - q.pos).length()).collect();
+        let mut ev = Vec::new();
+        run(&mut f, &w, &q, 4.0, &mut ev);
+        for (o, b) in f.officers.iter().zip(before) {
+            assert!(o.mode != OfficerMode::Board, "no car to go back to");
+            assert!((o.body.pos - q.pos).length() < b - 8.0, "running at the player");
+        }
+        // The stars clear: they stand down where they are.
+        q.stars = 0;
+        run(&mut f, &w, &q, 2.0, &mut ev);
+        assert!(f.officers.iter().all(|o| o.mode == OfficerMode::Board && o.body.pos.is_finite()));
+        assert!(f.take_unit(id, door, &w).is_none(), "taken once");
+    }
+
+    #[test]
+    fn the_passenger_fires_from_a_pursuing_car_from_three_stars() {
+        let w = Flat { wall: None };
+        let wx = SurfaceWeather::default();
+        for stars in [2u8, 3] {
+            let mut f = Force::new(47);
+            f.spawn_unit(at(0.0, -40.0), 0.0, 14.0);
+            let mut pos = at(0.0, 0.0);
+            let mut shots = Vec::new();
+            let mut b = no_bodies();
+            for _ in 0..(10.0 * 30.0) as usize {
+                let vel = geo::enu(pos).1 * 14.0;
+                pos = (pos + vel / 30.0).normalize() * geo::R;
+                let body = TrafficBody { kind: TrafficKind::Player, tile: TileId::new(0, 0, 0), index: 0, model: 0, colour: [0.5; 3], pos, yaw: 0.0, half: crate::cars::player_geom(0).half, velocity: vel };
+                let q = Quarry { pos, vel, car: Some(body), stars, seen: true, last_seen: Some(pos), search_radius: 200.0 };
+                let mut ev = Vec::new();
+                f.step(1.0 / 30.0, &w, &wx, &q, &mut b, &mut ev);
+                for e in ev {
+                    if let PoliceEvent::Shot { from, dir, .. } = e {
+                        shots.push((from, dir, q.chest()));
+                    }
+                }
+            }
+            assert!(f.officers.is_empty(), "nobody got out of a moving chase");
+            if stars < DRIVE_BY_STARS {
+                assert!(shots.is_empty(), "two stars: no shooting from the car");
+                continue;
+            }
+            assert!(shots.len() >= 3, "a burst from the window: {}", shots.len());
+            for (from, dir, chest) in &shots {
+                assert!(dir.dot((*chest - *from).normalize()) > 0.95, "at the player's car");
+            }
+        }
+    }
+
+    #[test]
+    fn a_police_car_steers_round_a_car_stopped_in_its_way() {
+        let w = Flat { wall: None };
+        let mut f = Force::new(53);
+        f.spawn_unit(at(0.0, -110.0), 0.0, 16.0);
+        // A car stopped square across the lane, between the police and the player.
+        let block = parked(at(0.0, -60.0), 0.0);
+        let q = quarry(at(0.0, 0.0), 1);
+        let wx = SurfaceWeather::default();
+        let mut b = move |p: DVec3, r: f64, out: &mut Vec<TrafficBody>| {
+            out.clear();
+            if (block.pos - p).length() < r + 5.0 {
+                out.push(block);
+            }
+        };
+        let mut ev = Vec::new();
+        for _ in 0..(20.0 * 30.0) as usize {
+            f.step(1.0 / 30.0, &w, &wx, &q, &mut b, &mut ev);
+        }
+        let hits = ev.iter().filter(|e| matches!(e, PoliceEvent::Rammed { body, .. } if body.kind == TrafficKind::Parked)).count();
+        assert_eq!(hits, 0, "it went round, not through");
+        assert!(ev.iter().any(|e| matches!(e, PoliceEvent::Deployed { .. })), "and reached the player");
+    }
+
+    #[test]
+    fn a_car_searching_far_from_the_player_is_not_recalled() {
+        let w = Flat { wall: None };
+        let mut f = Force::new(61);
+        // The player slipped 900 m away; the car searches where they were seen.
+        f.spawn_unit(at(0.0, -150.0), 0.0, 0.0);
+        let mut q = quarry(at(900.0, 0.0), 2);
+        q.seen = false;
+        q.last_seen = Some(at(0.0, 0.0));
+        let mut ev = Vec::new();
+        run(&mut f, &w, &q, 3.0, &mut ev);
+        assert_eq!(f.units.len(), 1, "still searching the circle");
+        // Once the stars clear, it is far off and goes.
+        q.stars = 0;
+        run(&mut f, &w, &q, 0.5, &mut ev);
+        assert!(f.units.is_empty());
+    }
+
+    #[test]
+    fn the_cars_close_in_from_behind_and_both_sides() {
+        let mut f = Force::new(59);
+        for k in 0..3 {
+            f.spawn_unit(at(k as f64 * 10.0, -100.0), 0.0, 0.0);
+        }
+        let mut sides: Vec<f64> = f.units.iter().map(|u| flank(u.slot)).collect();
+        sides.sort_by(f64::total_cmp);
+        assert_eq!(sides, vec![-1.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn the_driver_swerves_round_what_is_ahead_and_ignores_what_is_behind() {
+        let mut car = Vehicle::spawn(MODEL, COLOUR, at(0.0, 0.0), 0.0);
+        car.vel = car.forward() * 20.0;
+        let go = VehicleControls { throttle: 1.0, ..Default::default() };
+        // Dead ahead: a swerve one way or the other.
+        let ahead = steer_clear(&car, go, &[parked(at(0.0, 18.0), PI / 2.0)], true);
+        assert!(ahead.steer.abs() > 0.3, "swerves: {}", ahead.steer);
+        // A little to the right: round it on the left.
+        let right = steer_clear(&car, go, &[parked(at(1.2, 18.0), 0.0)], true);
+        assert!(right.steer < -0.2, "passes on the left: {}", right.steer);
+        // Behind, or well off to the side: nothing to do.
+        assert_eq!(steer_clear(&car, go, &[parked(at(0.0, -12.0), 0.0)], true).steer, 0.0);
+        assert_eq!(steer_clear(&car, go, &[parked(at(8.0, 18.0), 0.0)], true).steer, 0.0);
+        // The player's car is not dodged when it is to be rammed.
+        let mut p = parked(at(0.0, 18.0), 0.0);
+        p.kind = TrafficKind::Player;
+        assert_eq!(steer_clear(&car, go, &[p], false).steer, 0.0);
     }
 
     #[test]

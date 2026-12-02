@@ -5,7 +5,8 @@
 //! It is a resume snapshot, not a simulation save: traffic positions, debris,
 //! wrecks, rockets in flight and weather particles are not stored. The clock,
 //! the day and the snow setting are, and live weather is fetched afresh. The
-//! player's weapons, ammunition and wanted level are (schema version 2).
+//! player's weapons, ammunition and wanted level are (schema version 2), and
+//! whether the car is a police car taken from the police (version 3).
 //!
 //! The file lives in `<config dir>/gtw/save.json` and is written through a
 //! temporary file and a rename, so a crash mid-write cannot leave a half
@@ -19,8 +20,9 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// The schema version this build writes. Version 1 files (before the ground
-/// weapons) still load: they simply carry no `arms` record.
-pub const VERSION: u32 = 2;
+/// weapons) still load: they simply carry no `arms` record; version 2 files
+/// (before stolen police cars) load with every car an ordinary one.
+pub const VERSION: u32 = 3;
 /// The oldest version this build reads.
 pub const OLDEST: u32 = 1;
 
@@ -74,7 +76,8 @@ pub struct SavedFoot {
 }
 
 /// The car being driven (or the last one left behind): model, paint, pose,
-/// speed, health and how far the body is crumpled.
+/// speed, health, how far the body is crumpled, and whether it is a police
+/// car (version 3).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedCar {
     pub model: u8,
@@ -84,6 +87,8 @@ pub struct SavedCar {
     pub speed: f64,
     pub health: f32,
     pub damage: f32,
+    #[serde(default)]
+    pub police: bool,
 }
 
 /// The aircraft: its type, pose, velocity, configuration and fuel.
@@ -329,9 +334,9 @@ mod tests {
             version: VERSION,
             mode: SaveMode::Drive,
             foot: Some(SavedFoot { pos: origin().to_array(), yaw: 0.2, health: 90.0, style: 1 }),
-            car: Some(SavedCar { model: 3, colour: [0.2, 0.4, 0.6], pos: (origin() + DVec3::new(11.0, 12.0, 13.0)).to_array(), yaw: 2.0, speed: 14.5, health: 41.0, damage: 0.59 }),
+            car: Some(SavedCar { model: 3, colour: [0.2, 0.4, 0.6], pos: (origin() + DVec3::new(11.0, 12.0, 13.0)).to_array(), yaw: 2.0, speed: 14.5, health: 41.0, damage: 0.59, police: true }),
             plane: None,
-            last_car: Some(SavedCar { model: 7, colour: [0.7, 0.1, 0.2], pos: (origin() + DVec3::new(1.0, 2.0, 3.0)).to_array(), yaw: -0.3, speed: 0.0, health: 100.0, damage: 0.0 }),
+            last_car: Some(SavedCar { model: 7, colour: [0.7, 0.1, 0.2], pos: (origin() + DVec3::new(1.0, 2.0, 3.0)).to_array(), yaw: -0.3, speed: 0.0, health: 100.0, damage: 0.0, police: false }),
             clock: clock(),
             arms: Some(SavedArms { current: "bazooka".into(), mag: [0, 17, 1], reserve: [0, 120, 4], wanted: 2.5 }),
         }
@@ -401,6 +406,7 @@ mod tests {
         assert_eq!(c.model, 3);
         assert_eq!(c.colour, [0.2, 0.4, 0.6]);
         assert_eq!((c.yaw, c.speed, c.health, c.damage), (2.0, 14.5, 41.0, 0.59));
+        assert!(c.police && !car.last_car.as_ref().unwrap().police, "a stolen police car stays one");
         let plane = plane_state();
         let p = plane.plane.as_ref().unwrap();
         assert_eq!((p.spec.as_str(), p.gear, p.flaps, p.throttle, p.fuel), ("c172", 1.0, 0.25, 0.6, 0.75));
@@ -426,6 +432,14 @@ mod tests {
         let old = SaveState::load_from(&base.join("v1.json")).unwrap();
         assert_eq!(old.version, 1);
         assert!(old.arms.is_none());
+        // A version 2 car (before stolen police cars) loads as an ordinary car.
+        let mut v2 = car_state();
+        v2.version = 2;
+        let text = serde_json::to_string(&v2).unwrap().replace(",\"police\":true", "").replace(",\"police\":false", "");
+        assert!(!text.contains("police"));
+        std::fs::write(base.join("v2.json"), text).unwrap();
+        let old = SaveState::load_from(&base.join("v2.json")).unwrap();
+        assert!(!old.car.as_ref().unwrap().police);
         // A weapon this build does not know, or a wanted level out of range, is corrupt.
         let mut bad = car_state();
         bad.arms.as_mut().unwrap().current = "flamethrower".into();

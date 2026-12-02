@@ -41,6 +41,7 @@ the stars straight away.
 | Shooting an officer or a police car | 0.45 | 2 |
 | Killing an officer | 1.0 | 3 |
 | Destroying a police car | 0.8 | 3 |
+| Stealing a police car | 0.6 | 2 |
 
 The crowd's existing reports feed it: impacts, deaths and witnesses
 (`handle_crowd_events`), gunfire, arson, shooting at an occupied car and
@@ -64,7 +65,7 @@ always runs, because nobody on the ground can follow an aircraft.
 | --- | --- | --- |
 | 1 | 1 | chase and arrest; no shooting |
 | 2 | 2 | arrest if close, shoot if not |
-| 3 | 3 | shoot on sight, ram the player's car |
+| 3 | 3 | shoot on sight, ram the player's car, shoot from the car |
 | 4 | 4 | faster, more accurate |
 | 5 | 6 | everything they have |
 
@@ -72,16 +73,46 @@ always runs, because nobody on the ground can follow an aircraft.
 and not on top of a traffic car. While the player is hiding, they appear
 around the last-seen point instead of around the player. A new car comes
 every 6 − 0.8 × stars seconds until the table's count is reached. Cars further
-than 650 m away are recalled.
+than 650 m away are recalled. While the police are searching, distance is
+also measured from the last-seen point, so cars sent to search there are not
+recalled at once because the player is far away.
 
 **Driving.** A police car drives straight at its goal when it is close, in
 plain sight, or when the road would only lead away from it; otherwise it
 follows the road network. The goal is the player, or random points in the
-search circle while searching. Top speed is 20 + 3.5 × stars m/s. Near a
+search circle while searching. Top speed is 26 + 4.5 × stars m/s (110 km/h
+at one star, 175 km/h at five). A car more than 90 m behind is driven up to
+20% harder, never past the sedan's 52 m/s top speed. Near a
 player on foot, or a player whose car has stopped, it brakes to pull up
 short, and its two officers get out. At three stars it rams a moving
 player's car. A car that pushes on but gets nowhere backs out with the
-wheel turned. After three failed attempts it is taken away once out of
+wheel turned.
+
+**Weaving through traffic.** The driver looks ahead about 1.8 s (10 to 45 m)
+along its heading. The nearest car in its path that it is gaining on
+(traffic, parked cars, wrecks, other police, and the player's car below
+three stars) makes it aim at a point beside that car with room to spare.
+It passes on the side it was already turning towards, unless the obstacle is
+on that side. The closer the obstacle, the more this aim overrides the
+chase. If the gap is too short to swerve at that speed, it eases off and
+brakes (`police::steer_clear`).
+
+**Flanking.** Each car takes a side as it is sent: the first comes straight
+from behind, the next on the player's left, the next on the right, then
+round again (`police::flank`). Chasing a car, the side cars aim beside it,
+at a gap of both half-widths plus 1.4 m. Below three stars they ride
+alongside. From three stars the gap closes over the last 25 m, so they hit
+the side while the car behind rams the rear. Coming at a player on foot,
+the side cars approach from 9 m to either side, so the crew arrives from
+several directions.
+
+**Shooting from the car.** From three stars, a pursuing car with both
+officers aboard has the passenger fire three-round bursts from the window
+facing the player. The player must be seen, 4 to 45 m away, with a clear
+line from the window. The spread is the officers' spread for the range and
+the closing speed, half as wide again. Rounds go through the same trace and
+damage as officers' rounds, so in a car about one in three comes through
+the glass. After three failed attempts it is taken away once out of
 sight (after six, at any distance over 60 m) and dispatch sends another.
 Collisions with the player's car go through the same traffic-hit path as
 any other car.
@@ -123,6 +154,19 @@ pickup. A police car has 140 hit points against weapons; when they run out it
 catches fire and becomes a wreck like any other car, and it can be blown up by
 a rocket. Running officers down with a car works like running down
 pedestrians. Each of these is a crime (see the table).
+
+**Stealing a police car.** A police car that is stopped or crawling (under
+4 m/s), with a side within 1.6 m of the player, can be taken with the
+normal interact control. The prompt reads "Steal the police car". It
+comes before traffic and parked cars, after the player's own car. The car
+leaves the force with its damage. Anyone still aboard is pulled out on the
+player's side, staggered, and goes after the player on foot. Stealing is a
+crime (two stars at least). The car keeps its white paint and light bar,
+and in it the horn (B, or L3 on a gamepad) switches the siren and the
+flashing lights on and off. The player's siren is mixed as the nearest
+siren. Officers whose car was stolen or destroyed keep chasing on foot.
+They have no car to go back to, so when the stars clear, or when they are
+left more than 150 m behind, they are removed once out of the camera's view.
 
 **BUSTED.** The player is taken out of the car, all spare rounds are confiscated
 (the loaded magazines stay), the weapon is holstered, the stars clear and the
@@ -171,12 +215,17 @@ building.
 The heat is saved with the weapons, as before (`SavedArms::wanted`, schema
 version 2). A resumed game keeps its stars and starts the search from where
 the player is. The police and the pickups are streamed with the world and
-not saved.
+not saved. A police car the player took is saved as their car with
+`SavedCar::police` (schema version 3), so it comes back with its light bar.
+Version 1 and 2 saves still load, with every car an ordinary car. The siren
+starts off.
 
 ## Controls
 
 There are no new bindings. The usual walking, driving and weapon controls are
 all that is needed: run, hide, shoot back, or walk or drive over a crate.
+Interact steals a stopped police car. In a police car the horn action
+switches the siren instead of honking.
 
 ## Verification
 
@@ -192,7 +241,16 @@ all that is needed: run, hide, shoot back, or walk or drive over a crate.
     driver steers toward its aim; a boxed-in car is flagged as stalled and,
     once moved, reaches the player and lets its crew out; an officer pinned
     against a wall stalls and gets back in; officers head back to the car
-    once the player is out of sight.
+    once the player is out of sight; a stolen car leaves the force, its
+    crew is pulled out and chases on foot, and stands down when the stars
+    clear; the passenger fires from a pursuing car from three stars, not
+    at two; a car steers round a car stopped in its lane without touching
+    it and still reaches the player; the cars take the three sides; the
+    driver swerves round what is ahead, not what is behind or to the side,
+    and not round a player's car it means to ram; a car searching the
+    last-seen point is not recalled because the player is far away.
+  - `save`: a stolen police car round-trips, and a version 2 car without
+    the field loads as an ordinary car.
   - `pickups`: deterministic cells, placement on the pavement and waiting for
     the ground, refilling ammunition and health, respawn, and drops taken
     once and expiring.
@@ -201,8 +259,9 @@ all that is needed: run, hide, shoot back, or walk or drive over a crate.
 - `cargo test --test gtw_smoke` runs `--police` headless on flat ground,
   offline, with `--graphics low`. The script commits an assault and stands
   still until arrested. Then it takes the rifle and shoots at the police,
-  puts an officer down and picks up the dropped magazine. Finally it moves
-  900 m away out of sight until the police give up. It checks for each step.
+  puts an officer down and picks up the dropped magazine. It steals a
+  stopped police car, switches its siren on with the horn and gets out.
+  Finally it moves 900 m away out of sight until the police give up. It checks for each step.
   Ten runs in a row passed, each in under 80 s of game time.
 
 Not yet checked by hand: the look of the police cars, light bars, officers
@@ -212,9 +271,12 @@ headless runs check behaviour, not pixels.
 
 ## Limitations
 
-- No cover, flanking or group tactics. Officers run straight at the player;
+- No cover or group tactics on foot. Officers run straight at the player;
   one who gets stuck is put back in the car out of sight rather than walked
-  round the obstacle.
+  round the obstacle. Flanking is for the cars only.
+- Police cars steer round other cars, but not round buildings, kerbs or
+  street furniture; for those they rely on the road graph and on backing
+  out.
 - The catch-up moves cars and officers only out of the camera's view; a car
   stuck in plain sight still has to back out by itself.
 - No helicopters, road blocks or SWAT. Five stars is just more cars, faster
@@ -224,7 +286,9 @@ headless runs check behaviour, not pixels.
   replaced rather than steered out cleverly.
 - Police rounds pass through the crowd, and police cars do not hurt
   pedestrians.
-- Traffic does not pull over for sirens.
+- Traffic does not pull over for sirens, the police's or the player's;
+  police cars weave round it instead.
+- The police treat a stolen police car like any other car.
 - The player cannot shoot from a car, so a car chase is about escaping.
 - Busted and wasted have no money or hospital penalty, because the game
   has no money yet.

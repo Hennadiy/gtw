@@ -42,6 +42,8 @@ pub enum Crime {
     KillPolice,
     /// A police car destroyed.
     WreckPolice,
+    /// A police car stolen (its crew pulled out if they were aboard).
+    StealPolice,
 }
 
 impl Crime {
@@ -59,6 +61,7 @@ impl Crime {
             Crime::ShootPolice => (0.45, 2),
             Crime::KillPolice => (1.0, 3),
             Crime::WreckPolice => (0.8, 3),
+            Crime::StealPolice => (0.6, 2),
         }
     }
 }

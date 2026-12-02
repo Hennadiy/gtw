@@ -227,6 +227,7 @@ fn saved_car(v: &vehicle::Vehicle) -> save::SavedCar {
         speed: v.speed(),
         health: v.damage.health,
         damage: v.damage.crumple,
+        police: v.police,
     }
 }
 
@@ -2598,11 +2599,15 @@ impl Game {
                     self.status_until = self.real + 2.0;
                     return;
                 }
-                // The car left behind first, then a moving car being flagged
-                // down, then a parked one at the kerb, then an aircraft.
+                // The car left behind first, then a police car, then a moving
+                // car being flagged down, then a parked one at the kerb, then
+                // an aircraft.
                 if let Some(v) = self.last_car.as_ref().filter(|v| (v.pos - self.character.pos).length() < 4.0) {
                     let v = v.clone();
                     return self.enter_car(v);
+                }
+                if self.steal_police_car() {
+                    return;
                 }
                 if let Some(car) = self.world.take_traffic_car(self.character.pos, TALK_RADIUS) {
                     let model = car.model.min(cars::N_MODELS as u8 - 1);
@@ -2650,8 +2655,12 @@ impl Game {
         self.status_until = self.real + 1.5;
     }
 
-    /// Sound the car's horn, and say so on the HUD.
+    /// Sound the car's horn, and say so on the HUD. In a police car the
+    /// horn switches the siren instead.
     fn honk(&mut self) {
+        if self.toggle_siren() {
+            return;
+        }
         self.status = t!("ground.horn").into();
         self.status_until = self.real + 1.0;
         if let Some(a) = &self.audio {
@@ -3175,6 +3184,7 @@ impl Game {
         let p = DVec3::from_array(c.pos);
         let p = save::safe_position(&self.world, p).unwrap_or(p);
         let mut v = vehicle::Vehicle::spawn(c.model.min(cars::N_MODELS as u8 - 1), c.colour, p, c.yaw);
+        v.police = c.police;
         if c.speed.is_finite() {
             v.vel = v.forward() * c.speed;
         }
@@ -9514,6 +9524,8 @@ impl Game {
                 let own_aircraft = self.plane_visible && self.plane.on_ground && (self.plane.pos - self.character.pos).length() < AIRCRAFT_REACH;
                 if in_reach {
                     Some(t!("ground.re_enter_car").into())
+                } else if self.police_car_in_reach().is_some() {
+                    Some(t!("ground.take_police_car").into())
                 } else if self.traffic_in_reach(TALK_RADIUS) {
                     Some(t!("ground.take_moving_car").into())
                 } else if self.world.nearest_parked_car(self.character.pos, TALK_RADIUS).is_some() {

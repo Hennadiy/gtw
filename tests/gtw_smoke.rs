@@ -270,7 +270,8 @@ fn police_bust_fight_and_lose_them_headless() {
     // On foot on flat ground, offline: a crime brings a car that pulls up
     // and arrests the player; then shooting at the police raises the stars,
     // an officer goes down and drops ammunition that the player picks up,
-    // and getting far away out of sight loses them.
+    // a stopped police car is stolen (siren on) and left, and getting far
+    // away out of sight loses them.
     let mut c = bin();
     c.args([
         "--headless",
@@ -298,6 +299,8 @@ fn police_bust_fight_and_lose_them_headless() {
     assert!(text.contains("police [") && text.contains("]: busted"), "the player is arrested: {text}");
     assert!(text.contains("officer down"), "an officer goes down: {text}");
     assert!(text.contains("picked up"), "the dropped ammunition is picked up: {text}");
+    assert!(text.contains("stole a police car"), "a stopped police car is stolen: {text}");
+    assert!(text.contains("driving the police car, siren on"), "the horn switches its siren on: {text}");
     assert!(text.contains("lost them"), "the police are lost: {text}");
     assert!(text.contains("]: done"), "the script finishes: {text}");
     assert!(!text.to_lowercase().contains("panicked"), "no panic: {text}");

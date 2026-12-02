@@ -17,7 +17,10 @@
 //!   through the glass in a car; the player's rounds and blasts hurt
 //!   officers and police cars, which burn and go up as traffic does;
 //! * sirens and engines go into the ground mix, gunshots and the pickup
-//!   chime are synthesiser events; police and pickups go on the minimap.
+//!   chime are synthesiser events; police and pickups go on the minimap;
+//! * a stopped police car can be taken like any other car
+//!   (`steal_police_car`): it leaves the force with its light bar, its crew
+//!   is pulled out, and in it the horn switches the siren.
 //!
 //! Busted: an officer cuffs a player standing still beside them (one or two
 //! stars, or a stopped car at up to three). The spare rounds are taken and
@@ -88,7 +91,14 @@ pub(crate) struct Stats {
     /// Cars moved closer, and officers put back in their car, out of sight.
     pub relocated: u32,
     pub reboarded: u32,
+    /// Police cars the player took.
+    pub stolen: u32,
 }
+
+/// The player takes a police car from within this far of its sides (m),
+/// going no faster than `STEAL_SPEED` (m/s).
+const STEAL_REACH: f64 = 1.6;
+const STEAL_SPEED: f64 = 4.0;
 
 impl Law {
     pub fn new(script: bool) -> Self {
@@ -225,6 +235,19 @@ impl Game {
             let unseen = !world.in_view(u.car.pos - cam, 4.0) || (u.tries >= 6 && d > 60.0);
             !(gone && !officers.iter().any(|o| o.unit == u.id && o.alive()) && d > if u.tries >= 3 { 40.0 } else { 90.0 } && unseen)
         });
+        // Officers whose car was taken or destroyed walk off once nobody
+        // looks: as soon as the stars clear, or when left far behind.
+        let stars = self.law.wanted.stars();
+        let focus = self.focus_pos();
+        let units: Vec<u32> = self.law.force.units.iter().map(|u| u.id).collect();
+        self.law.force.officers.retain(|o| {
+            if units.contains(&o.unit) {
+                return true;
+            }
+            let gone = stars == 0 || !o.alive() || (o.body.pos - focus).length() > 150.0;
+            let d = (o.body.pos - cam).length();
+            !(gone && d > 30.0 && !world.in_view(o.body.pos - cam, 2.0))
+        });
         // The player's car runs officers down.
         if self.mode == Mode::Drive {
             if let Some((pos, yaw, half, vel)) = self.vehicle.as_ref().map(|v| (v.pos, v.yaw, v.half(), v.vel)) {
@@ -270,6 +293,51 @@ impl Game {
                 self.status_until = self.real + 2.0;
             }
         }
+    }
+
+    /// The police car the player could take from where they stand: the
+    /// nearest stopped or crawling one with a side within reach.
+    pub(crate) fn police_car_in_reach(&self) -> Option<u32> {
+        let p = self.character.pos;
+        self.law
+            .force
+            .units
+            .iter()
+            .filter(|u| u.car.vel.length() < STEAL_SPEED)
+            .map(|u| {
+                let d = p - u.car.pos;
+                let h = u.car.half();
+                let x = (d.dot(u.car.right()).abs() - h[0]).max(0.0);
+                let z = (d.dot(u.car.forward()).abs() - h[1]).max(0.0);
+                ((x * x + z * z).sqrt(), d.dot(u.car.up()).abs(), u.id)
+            })
+            .filter(|(gap, dy, _)| *gap < STEAL_REACH && *dy < 2.5)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, _, id)| id)
+    }
+
+    /// Take the police car in reach: anyone in it is pulled out, it is the
+    /// player's car from now on (light bar and siren included), and it is a
+    /// crime. Returns whether there was one to take.
+    pub(crate) fn steal_police_car(&mut self) -> bool {
+        let Some(id) = self.police_car_in_reach() else { return false };
+        let door = self.character.pos;
+        let Some((v, pulled)) = self.law.force.take_unit(id, door, &self.world) else { return false };
+        let at = v.pos;
+        self.enter_car(v);
+        self.crime(Crime::StealPolice, at);
+        self.law.stats.stolen += 1;
+        self.status = if pulled > 0 { t!("police.car_stolen_crew") } else { t!("police.car_stolen") }.into();
+        self.status_until = self.real + 3.0;
+        if pulled > 0 {
+            if let Some(a) = &self.audio {
+                a.event(audio::Event::Voice { kind: audio::VoiceKind::Scream, gain: 0.7, pan: 0.0 });
+            }
+        }
+        if self.law.script.is_some() {
+            println!("police [{:.1}s]: stole a police car, {pulled} officer(s) pulled out", self.real);
+        }
+        true
     }
 
     /// Send cars until the stars' number is out; send home what is too many.
@@ -765,18 +833,13 @@ impl Game {
             }
             let Some(geom) = self.car_geom.get(u.car.model as usize) else { continue };
             crate::car_instances(cam, &u.car, geom, night(u.car.pos), insts);
-            // The light bar across the roof: red on the left, blue on the right.
-            let Some((rot, o)) = crate::car_frame(cam, &u.car) else { continue };
-            let basis = Mat4::from_cols(rot.x_axis.extend(0.0), rot.y_axis.extend(0.0), rot.z_axis.extend(0.0), o.extend(1.0));
-            let roof = cars::height(u.car.model) + 0.04;
             let on = u.mode != police::UnitMode::Leave && (u.aboard > 0 || self.law.force.officers.iter().any(|o| o.unit == u.id && o.alive()));
-            for (side, col, lcol, phase) in [(-1.0f32, [0.9, 0.02, 0.01], crate::airfield::L_RED, 0u8), (1.0, [0.02, 0.08, 0.95], crate::airfield::L_BLUE, 128u8)] {
-                let local = Vec3::new(side * 0.27, roof, 0.15);
-                fixed(basis * Mat4::from_translation(local) * Mat4::from_scale(Vec3::new(0.26, 0.055, 0.11)), cars::M_CUBE, col, insts);
-                if on && lights.len() < render::MAX_DYN_LIGHTS {
-                    let p = o + rot * (local + Vec3::Y * 0.08);
-                    lights.push(crate::airfield::Light { pos: p.into(), inten: 260.0, dir: [0.0; 3], spread: 0.0, col: [lcol[0], lcol[1], lcol[2], 3], fx: [5, phase, 120, 1] });
-                }
+            light_bar(cam, &u.car, on, insts, lights);
+        }
+        // A police car the player took (the car itself is drawn with the player's).
+        if crate::car_drawn(self.mode) {
+            if let Some(v) = self.vehicle.as_ref().or(self.last_car.as_ref()).filter(|v| v.police && (v.pos - cam).length() < 1200.0) {
+                light_bar(cam, v, v.siren, insts, lights);
             }
         }
         for o in &self.law.force.officers {
@@ -853,6 +916,23 @@ impl Game {
                 traffic.push(audio::Emitter { pos: u.car.pos, kind: audio::EmitterKind::Traffic, speed, load: u.controls.throttle as f32 });
             }
         }
+        // The player's own police car, siren on: the nearest of all.
+        if let Some(v) = self.vehicle.as_ref().or(self.last_car.as_ref()).filter(|v| v.police && v.siren) {
+            sirens.insert(0, v.pos);
+        }
+    }
+
+    /// In a police car the horn switches the siren and the light bar
+    /// instead. Returns whether it did.
+    pub(crate) fn toggle_siren(&mut self) -> bool {
+        if self.mode != Mode::Drive {
+            return false;
+        }
+        let Some(v) = self.vehicle.as_mut().filter(|v| v.police) else { return false };
+        v.siren = !v.siren;
+        self.status = if v.siren { t!("ground.siren_on") } else { t!("ground.siren_off") }.into();
+        self.status_until = self.real + 1.5;
+        true
     }
 
     /// Minimap marks: police (flashing), pickups, and the search circle.
@@ -951,11 +1031,26 @@ impl Game {
 
     /// `--police`: a scripted chase for the smoke test. One star and standing
     /// still: busted. Two stars: they come shooting, the rifle puts an officer
-    /// down, the magazine is picked up; then the player gets clear away and
-    /// loses them.
+    /// down, the magazine is picked up; a stopped police car is stolen and
+    /// left again; then the player gets clear away and loses them.
     fn step_police_script(&mut self) {
         let Some((step, since)) = self.law.script else { return };
-        if self.mode != Mode::Walk || self.loading.as_ref().is_some_and(|l| l.done.is_none()) {
+        if self.loading.as_ref().is_some_and(|l| l.done.is_none()) {
+            return;
+        }
+        if self.mode == Mode::Drive && step == 6 {
+            // In the stolen car: siren on, then out again.
+            let now = self.real;
+            if now - since > 1.5 {
+                self.toggle_siren();
+                let siren = self.vehicle.as_ref().is_some_and(|v| v.police && v.siren);
+                println!("police [{now:.1}s]: driving the police car, siren {}", if siren { "on" } else { "off" });
+                self.exit_car();
+                self.law.script = Some((7, now));
+            }
+            return;
+        }
+        if self.mode != Mode::Walk {
             return;
         }
         let now = self.real;
@@ -1021,6 +1116,23 @@ impl Game {
                 }
             }
             5 => {
+                // Steal a stopped police car: stand at its door and interact.
+                let car = self.law.force.units.iter().filter(|u| u.car.vel.length() < 1.0).min_by(|a, b| (a.car.pos - pos).length().total_cmp(&(b.car.pos - pos).length())).map(|u| (u.car.pos, u.car.right(), u.car.half()));
+                if let Some((at, right, half)) = car {
+                    let door = at - right * (half[0] + 0.7);
+                    self.character.pos = crate::character::safe_point(&self.world, door).unwrap_or(door);
+                    self.character.vel = DVec3::ZERO;
+                    self.interact();
+                    if self.mode == Mode::Drive {
+                        self.law.script = Some((6, now));
+                    }
+                } else if now - since > 40.0 {
+                    println!("police [{now:.1}s]: no police car to steal");
+                    self.law.script = Some((7, now));
+                }
+            }
+            6 => self.law.script = Some((7, now)),
+            7 => {
                 // Get clear away: far off and out of sight, the stars go.
                 let (e, _, _) = geo::enu(pos);
                 let away = pos + e * 900.0;
@@ -1028,15 +1140,15 @@ impl Game {
                 self.character.pos = safe;
                 self.character.last_safe = safe;
                 self.character.vel = DVec3::ZERO;
-                self.law.script = Some((6, now));
+                self.law.script = Some((8, now));
             }
-            6 => {
+            8 => {
                 if !self.law.wanted.active() {
-                    println!("police [{now:.1}s]: done; {} car(s) sent, {} deployed, {} officer(s) down, wasted {}, busted {}", self.law.stats.units, self.law.stats.deployed, self.law.stats.officers_down, self.law.stats.wasted, self.law.stats.busted);
-                    self.law.script = Some((7, now));
+                    println!("police [{now:.1}s]: done; {} car(s) sent, {} deployed, {} officer(s) down, {} stolen, wasted {}, busted {}", self.law.stats.units, self.law.stats.deployed, self.law.stats.officers_down, self.law.stats.stolen, self.law.stats.wasted, self.law.stats.busted);
+                    self.law.script = Some((9, now));
                 } else if now - since > 90.0 {
                     println!("police [{now:.1}s]: they never lost the player");
-                    self.law.script = Some((7, now));
+                    self.law.script = Some((9, now));
                 }
             }
             _ => {}
@@ -1044,7 +1156,24 @@ impl Game {
     }
 
     pub(crate) fn police_done(&self) -> bool {
-        self.law.script.is_some_and(|(s, _)| s >= 7)
+        self.law.script.is_some_and(|(s, _)| s >= 9)
+    }
+}
+
+/// A police car's light bar across the roof: red on the left, blue on the
+/// right, flashing and lighting the street round it when `on`.
+fn light_bar(cam: DVec3, car: &crate::vehicle::Vehicle, on: bool, insts: &mut Vec<(u32, Inst)>, lights: &mut Vec<crate::airfield::Light>) {
+    let Some((rot, o)) = crate::car_frame(cam, car) else { return };
+    let basis = Mat4::from_cols(rot.x_axis.extend(0.0), rot.y_axis.extend(0.0), rot.z_axis.extend(0.0), o.extend(1.0));
+    let roof = cars::height(car.model) + 0.04;
+    for (side, col, lcol, phase) in [(-1.0f32, [0.9, 0.02, 0.01], crate::airfield::L_RED, 0u8), (1.0, [0.02, 0.08, 0.95], crate::airfield::L_BLUE, 128u8)] {
+        let local = Vec3::new(side * 0.27, roof, 0.15);
+        let m = basis * Mat4::from_translation(local) * Mat4::from_scale(Vec3::new(0.26, 0.055, 0.11));
+        insts.push((cars::M_CUBE, Inst { m: crate::inst_rows(m), tint: [col[0], col[1], col[2], 0.0], ext: [0.0, 1.0, 0.0, 0.0] }));
+        if on && lights.len() < render::MAX_DYN_LIGHTS {
+            let p = o + rot * (local + Vec3::Y * 0.08);
+            lights.push(crate::airfield::Light { pos: p.into(), inten: 260.0, dir: [0.0; 3], spread: 0.0, col: [lcol[0], lcol[1], lcol[2], 3], fx: [5, phase, 120, 1] });
+        }
     }
 }
 
