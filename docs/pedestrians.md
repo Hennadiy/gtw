@@ -79,8 +79,8 @@ tiles:
   disturbance and call for help;
 - an impact or death: people nearby flee or gather and call; the first helper
   emits a call;
-- police: people stop and watch for a few seconds (there is no police force in
-  this checkout; this is the hook);
+- police: people stop and watch for a few seconds when officers get out of a
+  car nearby (`World::crowd_police`);
 - a car approaching at more than 8 m/s: someone close and in its path starts to
   flee.
 
@@ -88,9 +88,9 @@ The aircraft's ground blasts and the player's ground weapons call
 `World::crowd_gunfire`. The ground weapons hit people through
 `World::crowd_ray`/`crowd_shoot` and blasts through `World::crowd_blast`, all on
 the crowd's own damage path (see [weapons.md](weapons.md)). `World::crowd_police`
-is ready for a police system. A witness event feeds `Game::crowd_wanted`, shown
-as a "Wanted" line in the ground HUD. It decays after 30 s and is saved with
-the weapons; no police chase is implemented.
+is called when officers deploy. Impacts, deaths and witness events are crimes
+on the wanted level (`Game::crime`), which brings the police; see
+[police.md](police.md).
 
 ## Impacts, damage and death
 
@@ -129,8 +129,8 @@ and measures 0.09 ms/tick, and drawing 120 of them all at near LOD costs about
 ## Controls
 
 There are no new key or gamepad bindings and no new clickable controls: the
-crowd is ambient. The only user-facing addition is the Wanted line when
-witnesses report a crime.
+crowd is ambient. Crimes the crowd sees raise the wanted stars (see
+[police.md](police.md)).
 
 ## Verification
 
@@ -153,8 +153,8 @@ witnesses report a crime.
 - OSM land use and transit stations are not available in `BuildingData`; the
   district mix is inferred from the road network, there is no explicit station
   crowd, and junction groups stand in for public-space gatherings.
-- The crowd reacts to aircraft ground blasts and the player's ground weapons,
-  but there is no police force yet.
+- The crowd reacts to aircraft ground blasts and the player's ground weapons.
+  Police rounds pass through people, and police cars do not hurt them.
 - Street furniture avoidance uses the lamp/signal spacing constants rather
   than the exact mesh furniture, and parked-car avoidance covers the kerbside
   cars the tile already keeps.
@@ -163,4 +163,4 @@ witnesses report a crime.
 - Traffic brakes for a person or body in its lane (`pedestrians::in_the_road`)
   and edges past a body slowly, but people still wait for a gap at the zebra
   rather than claiming right of way.
-- The wanted level is saved with the weapons, but no police respond to it.
+- The wanted level is saved with the weapons; the police and pickups are not.

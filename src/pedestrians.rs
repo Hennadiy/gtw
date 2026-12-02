@@ -1413,7 +1413,7 @@ pub fn ray(net: &RoadNet, peds: &[Ped], from: Vec3, dir: Vec3, max: f32, up: Vec
 
 /// A ray (unit `dir`) against a capsule from `a` to `b` of radius `r`: the
 /// distance at which it enters, if it does.
-fn ray_capsule(o: Vec3, dir: Vec3, a: Vec3, b: Vec3, r: f32) -> Option<f32> {
+pub(crate) fn ray_capsule(o: Vec3, dir: Vec3, a: Vec3, b: Vec3, r: f32) -> Option<f32> {
     // Sample the ray finely around its closest approach to the segment: a
     // capsule is small, so a few refinement passes are exact to a millimetre.
     let ab = b - a;

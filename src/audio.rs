@@ -167,6 +167,8 @@ pub enum Event {
     Reload(f32),
     /// the trigger pulled on an empty weapon (gain)
     DryFire(f32),
+    /// ammunition or a first-aid kit picked up (gain)
+    Pickup(f32),
 }
 
 /// The kind of pedestrian voice.
@@ -233,6 +235,8 @@ pub struct WorldAudio {
     pub wind: f32,
     /// Crowd murmur around the listener, 0..1.
     pub crowd: f32,
+    /// Police cars with their sirens going (planet frame).
+    pub sirens: Vec<DVec3>,
 }
 
 /// Distance gain and stereo pan for a sound at `pos`, heard at `cam` with the
@@ -1244,6 +1248,11 @@ struct Ground {
     wind: Bq,
     crowd: Bq,
     crowd_ph: f32,
+    /// The nearest sirens: gain, pan, and each one's own phase.
+    sirens: [(f32, f32); 2],
+    siren_ph: [f32; 2],
+    siren_sweep: [f32; 2],
+    siren_lp: [Bq; 2],
     slots: [TrafficSlot; MAX_TRAFFIC_VOICES],
     traffic_ph: [f32; MAX_TRAFFIC_VOICES],
     traffic_lp: [Bq; MAX_TRAFFIC_VOICES],
@@ -1263,6 +1272,10 @@ impl Ground {
             wind: Bq::new(Bq::bp, 900.0, 0.55),
             crowd: Bq::new(Bq::bp, 620.0, 0.7),
             crowd_ph: 0.0,
+            sirens: [(0.0, 0.0); 2],
+            siren_ph: [0.0; 2],
+            siren_sweep: [0.0, 0.37],
+            siren_lp: [Bq::new(Bq::lp, 2600.0, 0.7); 2],
             slots: [TrafficSlot::default(); MAX_TRAFFIC_VOICES],
             traffic_ph: [0.0; MAX_TRAFFIC_VOICES],
             traffic_lp: [Bq::new(Bq::lp, 340.0, 0.9); MAX_TRAFFIC_VOICES],
@@ -1282,8 +1295,17 @@ impl Ground {
         let wv = w.wind.max(0.0);
         self.wind.bp(400.0 + 26.0 * wv, 0.55 + 0.015 * wv);
         self.slots = [TrafficSlot::default(); MAX_TRAFFIC_VOICES];
+        self.sirens = [(0.0, 0.0); 2];
         if w.live <= 0.001 {
             return;
+        }
+        let mut near: Vec<&DVec3> = w.sirens.iter().filter(|p| p.is_finite()).collect();
+        near.sort_by(|a, b| (**a - w.cam).length().total_cmp(&(**b - w.cam).length()));
+        for (slot, p) in self.sirens.iter_mut().zip(near) {
+            // A siren carries: it fades more slowly than an engine.
+            let d = (*p - w.cam).length();
+            let (_, pan) = emitter_gain_pan(w.cam, w.right, *p);
+            *slot = (((40.0 / (d + 30.0)).min(1.0)) as f32, pan);
         }
         let near = nearest_emitters(w.cam, &w.traffic, MAX_TRAFFIC_VOICES);
         for (slot, &i) in self.slots.iter_mut().zip(&near) {
@@ -1355,6 +1377,25 @@ impl Ground {
             let (a, b) = pan(y, slot.pan);
             l += a * slot.gain;
             r += b * slot.gain;
+        }
+        // Sirens: a wail sweeping up and down between about 650 and 1450 Hz
+        // every few seconds, a little raspy, each car on its own cycle.
+        for i in 0..2 {
+            let (gain, pn) = self.sirens[i];
+            if gain <= 0.001 {
+                continue;
+            }
+            self.siren_sweep[i] = (self.siren_sweep[i] + DT / 4.2).fract();
+            let k = self.siren_sweep[i];
+            let tri = if k < 0.5 { k * 2.0 } else { 2.0 - k * 2.0 };
+            let f = 650.0 + 800.0 * (tri * tri * (3.0 - 2.0 * tri));
+            self.siren_ph[i] = (self.siren_ph[i] + f * DT).fract();
+            let ph = self.siren_ph[i];
+            let saw = (ph * 2.0 - 1.0) * 0.4 + (TAU * ph).sin() * 0.6;
+            let y = self.siren_lp[i].run(saw) * 0.075 * gain;
+            let (a, b) = pan(y, pn);
+            l += a;
+            r += b;
         }
         // A nearby crowd: an undifferentiated murmur with a slow ebb and flow.
         if w.crowd > 0.001 {
@@ -2016,6 +2057,16 @@ impl Synth {
                 let v = Voice::new(0.08, 0.1, Bus::Ground).strike(0.25 * s).res([2100.0, 4800.0], [14.0, 16.0], [0.07 * s, 0.04 * s]);
                 self.push(v);
             }
+            Event::Pickup(s) => {
+                let s = s.clamp(0.1, 1.5);
+                // Two bright rising notes, and the clack of the crate.
+                for (k, f) in [(0.0, 880.0), (0.09, 1320.0)] {
+                    let v = Voice::new(0.35, 0.0, Bus::Ground).delay(k).tone(f, f * 1.02, 0.09 * s, 0.22);
+                    self.push(v);
+                }
+                let v = Voice::new(0.1, 0.0, Bus::Ground).strike(0.2 * s).res([700.0, 1900.0], [10.0, 12.0], [0.06 * s, 0.03 * s]);
+                self.push(v);
+            }
             Event::Chute(s) => {
                 let s = s.clamp(0.2, 2.0);
                 // The canopy snatching open: a cloth crack, a hard low thump
@@ -2363,7 +2414,7 @@ mod tests {
         p.warn = Warn { stall: 1.0, pull_up: true, overspeed: 1.0, gear: true, ..Default::default() };
         for cabin in [0.0, 1.0] {
             p.cabin = cabin;
-            let ev = [Event::Boom(2.0), Event::Snap(2.0), Event::Bump(3.0), Event::Touch(8.0), Event::Clunk(1.0), Event::Crunch(2.0), Event::Splash(2.0), Event::Thunder { delay: 0.0, near: 100.0, far: 4000.0, power: 2.0, pan: 1.0 }, Event::Footstep { surface: Surface::Asphalt, gain: 1.0, pan: -0.5 }, Event::Scrape(2.0), Event::Horn(2.0), Event::Crash(2.0), Event::Chute(2.0), Event::Gunshot { gain: 1.5, pan: 0.2, near: 1.0 }, Event::RocketLaunch { gain: 1.5, pan: -0.2 }, Event::BulletHit { metal: true, gain: 1.2, pan: 0.0 }, Event::BulletHit { metal: false, gain: 1.2, pan: 0.0 }, Event::Reload(1.5), Event::DryFire(1.5)];
+            let ev = [Event::Boom(2.0), Event::Snap(2.0), Event::Bump(3.0), Event::Touch(8.0), Event::Clunk(1.0), Event::Crunch(2.0), Event::Splash(2.0), Event::Thunder { delay: 0.0, near: 100.0, far: 4000.0, power: 2.0, pan: 1.0 }, Event::Footstep { surface: Surface::Asphalt, gain: 1.0, pan: -0.5 }, Event::Scrape(2.0), Event::Horn(2.0), Event::Crash(2.0), Event::Chute(2.0), Event::Gunshot { gain: 1.5, pan: 0.2, near: 1.0 }, Event::RocketLaunch { gain: 1.5, pan: -0.2 }, Event::BulletHit { metal: true, gain: 1.2, pan: 0.0 }, Event::BulletHit { metal: false, gain: 1.2, pan: 0.0 }, Event::Reload(1.5), Event::DryFire(1.5), Event::Pickup(1.5)];
             let x = render(p, &ev, 1.5);
             assert!(x.iter().all(|s| s[0].is_finite() && s[1].is_finite() && s[0].abs() <= 1.0 && s[1].abs() <= 1.0));
         }
@@ -2416,6 +2467,7 @@ mod tests {
             live: 0.0,
             wind: 50.0,
             crowd: 1.0,
+            sirens: vec![DVec3::new(10.0, 0.0, 0.0)],
         });
         let x: Vec<f32> = (0..RATE).map(|_| s.next().unwrap()).collect();
         assert!(x.iter().all(|v| *v == 0.0), "live = 0 keeps the ground out of the mix");
@@ -2430,7 +2482,7 @@ mod tests {
         *shared.params.lock() = p;
         let mut s = Synth::new(shared.clone());
         s.p = p;
-        *shared.world.lock() = Arc::new(WorldAudio { cam: DVec3::ZERO, right: DVec3::X, car: None, traffic: Vec::new(), live, wind: 0.0, crowd: 0.0 });
+        *shared.world.lock() = Arc::new(WorldAudio { cam: DVec3::ZERO, right: DVec3::X, car: None, traffic: Vec::new(), live, wind: 0.0, crowd: 0.0, sirens: Vec::new() });
         for _ in 0..RATE {
             s.next();
         }
@@ -2461,7 +2513,7 @@ mod tests {
         let shared = Arc::new(Shared::default());
         *shared.params.lock() = Params { live: 1.0, master: 1.0, ..Default::default() };
         let mut s = Synth::new(shared.clone());
-        *shared.world.lock() = Arc::new(WorldAudio { cam: DVec3::ZERO, right: DVec3::X, car: None, traffic: Vec::new(), live: 1.0, wind: 0.0, crowd: 0.9 });
+        *shared.world.lock() = Arc::new(WorldAudio { cam: DVec3::ZERO, right: DVec3::X, car: None, traffic: Vec::new(), live: 1.0, wind: 0.0, crowd: 0.9, sirens: Vec::new() });
         let mut quiet = Vec::new();
         for _ in 0..RATE / 2 {
             quiet.push(s.next().unwrap());

@@ -1,0 +1,199 @@
+# Police, wanted level and pickups
+
+Crimes on the ground earn wanted stars. The police send patrol cars, and
+officers get out to arrest the player or shoot. Ammunition and first-aid
+crates lie around the streets, so running out of rounds is no longer the end
+of a fight.
+
+The code is split the same way as the weapons:
+
+- `src/wanted.rs`: the wanted level, crimes, stars, and how the player
+  loses the police. Pure model, unit-tested.
+- `src/police.rs`: police cars and officers (the player's own `Vehicle` and
+  `Character`, driven by simple brains). Unit-tested on synthetic flat
+  ground with a wall.
+- `src/pickups.rs`: where crates go, what they hold and when they come back.
+  Unit-tested.
+- `src/chase.rs`: connects the three to the game: sight checks, dispatch,
+  shots, damage, BUSTED and WASTED, drawing, sirens, the minimap and the HUD.
+
+There is no second world. Police cars use the same car physics, collision
+boxes, roads (`World::road_guide`, `World::road_spawn`) and surface queries as
+the player's car. Officers use the player's body. Police shots go through the
+game's own weapon ray (`arms::cast`).
+
+## Wanted level
+
+Crimes add *heat* from 0 to 5. The stars shown are the heat rounded up, so the
+first offence that is seen is one star. Hurting the police puts a floor under
+the stars straight away.
+
+| Crime | Heat | Fewest stars |
+| --- | --- | --- |
+| A shot fired where people are | 0.07 | — |
+| Someone hurt by the player (seen) | 0.4 | 1 |
+| Someone killed by the player (seen) | 0.8 | 1 |
+| A witness report | 0.3 | 1 |
+| A car set alight | 0.5 | 1 |
+| An explosion | 0.4 | 1 |
+| Ramming a police car | 0.3 | 1 |
+| Shooting an officer or a police car | 0.45 | 2 |
+| Killing an officer | 1.0 | 3 |
+| Destroying a police car | 0.8 | 3 |
+
+The crowd's existing reports feed it: impacts, deaths and witnesses
+(`handle_crowd_events`), gunfire, arson and explosions (`firefight.rs`). The
+old 30-second decay of the crowd's wanted value is gone.
+
+**Losing them.** While any police car (120 m) or officer (85 m) can see the
+player along a clear line, the last-seen point follows the player and nothing
+cools. Anyone within 14 m is seen through walls. Once out of sight, the
+police search a circle of 90 + 45 × stars metres around where they last saw
+the player. Staying hidden for 12 + 7 × stars seconds clears the stars. Out
+of the circle the clock runs three times faster. Until a car has come within
+sight range of the search, the clock does not run inside the circle: you
+cannot hide from police who have not come looking yet. In the air the clock
+always runs, because nobody on the ground can follow an aircraft.
+
+## Police response
+
+| Stars | Cars | Behaviour |
+| --- | --- | --- |
+| 1 | 1 | chase and arrest; no shooting |
+| 2 | 2 | arrest if close, shoot if not |
+| 3 | 3 | shoot on sight, ram the player's car |
+| 4 | 4 | faster, more accurate |
+| 5 | 6 | everything they have |
+
+**Dispatch.** Cars appear on a road 140–260 m away, out of the camera's view,
+and not on top of a traffic car. While the player is hiding, they appear
+around the last-seen point instead of around the player. A new car comes
+every 6 − 0.8 × stars seconds until the table's count is reached. Cars further
+than 650 m away are recalled.
+
+**Driving.** A police car drives straight at its goal when it is close, in
+plain sight, or when the road would only lead away from it; otherwise it
+follows the road network. The goal is the player, or random points in the
+search circle while searching. Top speed is 20 + 3.5 × stars m/s. Near a
+player on foot, or a player whose car has stopped, it brakes to pull up
+short, and its two officers get out. At three stars it rams a moving
+player's car. A car that pushes on but gets nowhere backs out with the
+wheel turned. After three failed attempts it is taken away once out of
+sight (after six, at any distance over 60 m) and dispatch sends another.
+Collisions with the player's car go through the same traffic-hit path as
+any other car.
+
+**Officers.** Officers run at the player. At one or two stars, a player who
+stands still within 1.7 m for 1.6 s is handcuffed (the arrest bar fills on the
+HUD; moving resets it). From two stars, officers in range and in sight stop
+and fire three-round bursts. Spread narrows with the stars, widens with
+distance and with the player's speed, and each round does 4 + 1.2 × stars
+damage. In a car, the body stops most rounds; about one in three comes
+through the glass. Police rounds do not hit bystanders. When the player
+drives off or the stars clear, officers run back and get in, and the car
+leaves.
+
+**Fighting back.** An officer has 100 hit points, so three rifle rounds put one
+down. An officer who goes down drops a full rifle magazine (30 rounds) as a
+pickup. A police car has 140 hit points against weapons; when they run out it
+catches fire and becomes a wreck like any other car, and it can be blown up by
+a rocket. Running officers down with a car works like running down
+pedestrians. Each of these is a crime (see the table).
+
+**BUSTED.** The player is taken out of the car, all spare rounds are confiscated
+(the loaded magazines stay), the weapon is holstered, the stars clear and the
+police go.
+
+**WASTED.** Dying on foot, in a fall or at the wheel shows WASTED. The
+player comes back as before, with the stars cleared and the police gone.
+
+## Pickups
+
+Crates sit on the pavement next to roads, about one in each zoom-17 map tile
+(roughly 300 m across) within 420 m of the player. Where they go is a hash of
+the tile, so the same street always has the same crate.
+
+| Crate | Colour | Holds | Comes back after |
+| --- | --- | --- | --- |
+| Rifle rounds | amber | 90 | 75 s |
+| Rockets | red | 4 | 120 s |
+| First aid | green | 50 health | 90 s |
+
+A crate spins and glows, and shows on the minimap as a small square in its
+colour. Walk or drive over it (within 1.7 m) to take it. Rounds go into the
+weapon's spare first, then into an empty magazine. A crate you have no room
+for stays where it is. Officers' drops disappear after 60 s. Crates wait
+until the ground under them has loaded, and never go in water or inside a
+building.
+
+## HUD, minimap and sound
+
+- **Stars:** top right; new ones flash. While searching, an "evade" bar shows
+  how close the player is to losing them.
+- **Arrest bar:** shown while being handcuffed.
+- **Banner:** a large BUSTED or WASTED.
+- **Messages:** "Spotted!", "The police lost sight of you", "You lost the
+  police", "Officer down", and the amount from each pickup, in English and
+  French.
+- **Minimap:** police cars are flashing red and blue dots, officers small
+  dots, and pickups coloured squares. While searching, a red circle shows
+  the search area.
+- **Sound:** police cars carry a synthesised wail in the ground mix (the
+  nearest two, panned), their engines are traffic emitters, police shots are
+  the rifle's shot, and pickups play a short chime.
+
+## Save
+
+The heat is saved with the weapons, as before (`SavedArms::wanted`, schema
+version 2). A resumed game keeps its stars and starts the search from where
+the player is. The police and the pickups are streamed with the world and
+not saved.
+
+## Controls
+
+There are no new bindings. The usual walking, driving and weapon controls are
+all that is needed: run, hide, shoot back, or walk or drive over a crate.
+
+## Verification
+
+- `cargo test` runs the unit tests:
+  - `wanted`: stars and floors, losing them inside and outside the circle,
+    being spotted again, save clamping.
+  - `police`: cars and behaviour per star level; a car drives to a player on
+    foot and deploys; arrest at one star; a running player is not
+    arrested; shots at three stars aimed at the player; a wall blocks sight;
+    officers go down to rifle rounds and bodies are cleared; the crew
+    reboards and the car leaves when the stars clear; ramming at three
+    stars; a stuck car backs out; the player's car knocks officers down; the
+    driver steers toward its aim.
+  - `pickups`: deterministic cells, placement on the pavement and waiting for
+    the ground, refilling ammunition and health, respawn, and drops taken
+    once and expiring.
+  - `audio`: the pickup chime is among the one-shots checked, and a siren
+    stays silent when the ground mix is off.
+- `cargo test --test gtw_smoke` runs `--police` headless on flat ground,
+  offline, with `--graphics low`. The script commits an assault and stands
+  still until arrested. Then it takes the rifle and shoots at the police,
+  puts an officer down and picks up the dropped magazine. Finally it moves
+  900 m away out of sight until the police give up. It checks for each step.
+  Ten runs in a row passed, each in under 80 s of game time.
+
+Not yet checked by hand: the look of the police cars, light bars, officers
+and crates from the normal cameras, by day and at night; the siren level
+against traffic; and a chase through a real, streamed city online. The
+headless runs check behaviour, not pixels.
+
+## Limitations
+
+- No cover, flanking or group tactics. Officers run straight at the player.
+- No helicopters, road blocks or SWAT. Five stars is just more cars, faster
+  and more accurate.
+- Police cars follow the road graph greedily and drive straight when close.
+  In a dense street grid they can take odd routes. A boxed-in car is
+  replaced rather than steered out cleverly.
+- Police rounds pass through the crowd, and police cars do not hurt
+  pedestrians.
+- Traffic does not pull over for sirens.
+- The player cannot shoot from a car, so a car chase is about escaping.
+- Busted and wasted have no money or hospital penalty, because the game
+  has no money yet.

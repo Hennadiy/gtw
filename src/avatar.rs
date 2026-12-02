@@ -112,7 +112,8 @@ pub struct Palette {
     pub shoe: [f32; 3],
 }
 
-/// One of four palettes; an out-of-range style falls back to the first.
+/// One of four palettes the player picks from, plus the police uniform
+/// (style 4); an out-of-range style falls back to the first.
 pub fn palette(style: u8) -> Palette {
     let p = |skin: [f32; 3], cloth: [f32; 3], pants: [f32; 3], hair: [f32; 3], shoe: [f32; 3]| Palette { skin, cloth, pants, hair, shoe };
     match style as usize {
@@ -120,6 +121,9 @@ pub fn palette(style: u8) -> Palette {
         1 => p([0.42, 0.27, 0.18], [0.14, 0.18, 0.08], [0.035, 0.05, 0.10], [0.03, 0.025, 0.02], [0.30, 0.30, 0.30]),
         // Slate hoodie + charcoal jeans + blonde hair + red sneakers
         2 => p([0.62, 0.45, 0.34], [0.16, 0.19, 0.25], [0.06, 0.06, 0.07], [0.50, 0.36, 0.16], [0.55, 0.12, 0.08]),
+        // Police uniform (`police::STYLE`, not a player choice): navy shirt
+        // and trousers, short dark hair, black boots.
+        4 => p([0.40, 0.26, 0.17], [0.018, 0.03, 0.085], [0.012, 0.018, 0.05], [0.025, 0.02, 0.015], [0.015, 0.015, 0.015]),
         // Crimson hoodie + black jeans + black hair + white sneakers
         3 => p([0.30, 0.19, 0.12], [0.34, 0.05, 0.05], [0.03, 0.03, 0.035], [0.02, 0.02, 0.02], [0.60, 0.60, 0.58]),
         // Charcoal hoodie + indigo jeans + brown hair + white sneakers

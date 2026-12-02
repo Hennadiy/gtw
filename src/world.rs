@@ -166,6 +166,10 @@ pub enum TrafficKind {
     /// A burnt-out car (`arms::Wreck`, owned by the game): solid, but not
     /// part of any tile's traffic.
     Wreck,
+    /// A police car (`police::Unit`, owned by the game; `index` is its id).
+    Police,
+    /// The player's own car, as police cars see it.
+    Player,
 }
 
 /// One car as the player's physics sees it: an oriented box in the planet frame.
@@ -1114,7 +1118,7 @@ impl World {
                 pk.shift += shove.as_vec3();
                 pk.bump += velocity.as_vec3();
             }
-            TrafficKind::Wreck => {}
+            TrafficKind::Wreck | TrafficKind::Police | TrafficKind::Player => {}
         }
     }
 
@@ -1142,7 +1146,7 @@ impl World {
                 pk.bump += push;
                 Some(crate::arms::CAR_HEALTH - pk.wear)
             }
-            TrafficKind::Wreck => None,
+            TrafficKind::Wreck | TrafficKind::Police | TrafficKind::Player => None,
         }
     }
 
@@ -1152,7 +1156,7 @@ impl World {
         let wear = match body.kind {
             TrafficKind::Moving => b.cars.get(body.index).filter(|c| c.model == body.model)?.wear,
             TrafficKind::Parked => b.parked.get(body.index).filter(|p| p.model == body.model)?.wear,
-            TrafficKind::Wreck => return None,
+            TrafficKind::Wreck | TrafficKind::Police | TrafficKind::Player => return None,
         };
         Some(crate::arms::CAR_HEALTH - wear)
     }
@@ -2826,6 +2830,222 @@ impl World {
         let key = |d: &DetailDraw| Vec3::new(d.u[0], d.u[1], d.u[2]).length() - d.radius;
         details.sort_by(|a, b| key(a).total_cmp(&key(b)));
         (tiles, tess, details, near_inst)
+    }
+}
+
+/// The nearest point of a road's centreline to `rel` (tile-relative): the
+/// distance along it and how far off it is (m).
+fn nearest_on_path(p: &crate::roads::Path, rel: Vec3) -> (f32, f32) {
+    let mut best = (0.0f32, f32::INFINITY);
+    for k in 0..p.pts.len().saturating_sub(1) {
+        let (a, b) = (p.pts[k], p.pts[k + 1]);
+        let ab = b - a;
+        let len2 = ab.length_squared();
+        let t = if len2 > 1e-6 { ((rel - a).dot(ab) / len2).clamp(0.0, 1.0) } else { 0.0 };
+        let d = (a + ab * t - rel).length();
+        if d < best.1 {
+            best = (p.cum[k] + (p.cum[k + 1] - p.cum[k]) * t, d);
+        }
+    }
+    best
+}
+
+/// The way out of junction `node` that best heads along `to` (a unit
+/// direction), but for `skip`: the road, where on it, which way along it
+/// (+1 towards its end), and the direction it leaves in.
+fn best_exit(net: &RoadNet, node: u64, skip: u32, to: Vec3) -> Option<(u32, f32, f32, Vec3)> {
+    let mut best: Option<(f32, (u32, f32, f32, Vec3))> = None;
+    for l in net.nodes.get(&node)? {
+        if l.path == skip {
+            continue;
+        }
+        let Some(q) = net.paths.get(l.path as usize) else { continue };
+        if q.hidden {
+            continue;
+        }
+        let (s, signs): (f32, &[f32]) = match l.end {
+            0 => (0.0, &[1.0]),
+            1 => (q.len, &[-1.0]),
+            _ => (l.at, &[1.0, -1.0]),
+        };
+        for &sign in signs {
+            let dir = q.sample(s).1 * sign;
+            let score = dir.dot(to);
+            if best.is_none_or(|(b, _)| score > b) {
+                best = Some((score, (l.path, s, sign, dir)));
+            }
+        }
+    }
+    best.map(|(_, x)| x)
+}
+
+/// The police's use of the road network: the same detail tiles, roads and
+/// road index the traffic and the player's car use.
+impl World {
+    /// The road under or beside `p` within `reach` m (tunnels left out): its
+    /// tile, the path and the distance along it.
+    fn road_near(&self, p: DVec3, reach: f32) -> Option<(TileId, u32, f32)> {
+        if !p.is_finite() {
+            return None;
+        }
+        let (lat, lon, alt) = geo::pos_to_lla(p);
+        let id = TileId::at(lat, lon, DATA_ZOOM);
+        let Some(BSlot::Ready(b)) = self.builds.get(&id) else { return None };
+        let (u, v) = id.frac(lat, lon);
+        let ext = b.road_index.ext();
+        if let Some(h) = b.road_index.query_for_body(&b.net, [(u * ext as f64) as f32, (v * ext as f64) as f32], alt) {
+            if b.net.paths.get(h.path as usize).is_some_and(|q| !q.hidden && !h.sidewalk) {
+                return Some((id, h.path, h.s));
+            }
+        }
+        let rel = (p - b.center).as_vec3();
+        let mut best: Option<(f32, u32, f32)> = None;
+        for (i, q) in b.net.paths.iter().enumerate() {
+            if q.hidden || q.pts.is_empty() || (q.pts[0] - rel).length() > q.len + reach + q.drive_half {
+                continue;
+            }
+            let (s, d) = nearest_on_path(q, rel);
+            let off = (d - q.drive_half).max(0.0);
+            if off < reach && best.is_none_or(|(bd, _, _)| off < bd) {
+                best = Some((off, i as u32, s));
+            }
+        }
+        best.map(|(_, i, s)| (id, i, s))
+    }
+
+    /// A point `look` m ahead along the roads from `pos`, moving along `fwd`,
+    /// that leads towards `target`: at each junction ahead the way that heads
+    /// most nearly at the target is taken. Police drive the middle of their
+    /// side of a two-way road. None off the road network.
+    pub fn road_guide(&self, pos: DVec3, fwd: DVec3, target: DVec3, look: f64) -> Option<DVec3> {
+        let (id, start, s0) = self.road_near(pos, 25.0)?;
+        let Some(BSlot::Ready(b)) = self.builds.get(&id) else { return None };
+        let net = &b.net;
+        let up = b.center.normalize().as_vec3();
+        let goal = (target - b.center).as_vec3();
+        let fwd = fwd.as_vec3();
+        let point = |q: &crate::roads::Path, s: f32, sign: f32| {
+            let (p, t) = q.sample(s.clamp(0.0, q.len));
+            let right = (t * sign).cross(up).normalize_or_zero();
+            let side = if q.oneway { 0.0 } else if net.left { -1.0 } else { 1.0 };
+            b.center + (p + right * (q.drive_half * 0.3 * side)).as_dvec3()
+        };
+        let (mut cur, mut s) = (start, s0);
+        let q = net.paths.get(cur as usize)?;
+        let (p0, t0) = q.sample(s);
+        let to = (goal - p0).normalize_or_zero();
+        let score = |d: Vec3| d.dot(to) + 0.6 * d.dot(fwd);
+        let mut sign = if score(t0) >= score(-t0) { 1.0 } else { -1.0 };
+        let mut left = look as f32;
+        for _ in 0..6 {
+            let q = net.paths.get(cur as usize)?;
+            // A side road joining ahead that heads more nearly at the target.
+            let ahead = |j: f32| (j - s) * sign;
+            let mut joins: Vec<(f32, u64)> = q.junctions.iter().copied().filter(|&(j, _)| ahead(j) > 2.0 && ahead(j) < left).collect();
+            joins.sort_by(|a, b| ahead(a.0).total_cmp(&ahead(b.0)));
+            let mut turned = false;
+            for (j, node) in joins {
+                let (np, nt) = q.sample(j);
+                let to = (goal - np).normalize_or_zero();
+                if let Some((path, at, sg, dir)) = best_exit(net, node, cur, to) {
+                    if dir.dot(to) > (nt * sign).dot(to) + 0.3 {
+                        left -= ahead(j);
+                        (cur, s, sign) = (path, at, sg);
+                        turned = true;
+                        break;
+                    }
+                }
+            }
+            if turned {
+                continue;
+            }
+            let end = s + sign * left;
+            if (0.0..=q.len).contains(&end) {
+                return Some(point(q, end, sign));
+            }
+            // On to the end of this road and the way on from there.
+            let (e, k) = if sign > 0.0 { (q.len, 1) } else { (0.0, 0) };
+            left -= (e - s).abs();
+            let (np, nt) = q.sample(e);
+            let to = (goal - np).normalize_or_zero();
+            match best_exit(net, q.nodes[k], cur, to) {
+                Some((path, at, sg, _)) => (cur, s, sign) = (path, at, sg),
+                None => {
+                    // A tile's edge: straight on into the next; a dead end: stop there.
+                    let carry = if q.edge[k] != 0 { left.max(0.0) } else { 0.0 };
+                    return Some(b.center + (np + nt * sign * carry).as_dvec3());
+                }
+            }
+        }
+        let q = net.paths.get(cur as usize)?;
+        Some(point(q, s, sign))
+    }
+
+    /// A place on a road between `min` and `max` m from `centre` to bring a
+    /// police car in, facing towards the centre: picked among the ready
+    /// tiles' roads by `pick` (0..1).
+    pub fn road_spawn(&self, centre: DVec3, min: f64, max: f64, pick: f64) -> Option<(DVec3, f64)> {
+        if !centre.is_finite() {
+            return None;
+        }
+        let (lat, lon, _) = geo::pos_to_lla(centre);
+        let c = TileId::at(lat, lon, DATA_ZOOM);
+        let size = 1i64 << DATA_ZOOM;
+        let mut spots = Vec::new();
+        for dy in -1..=1i64 {
+            for dx in -1..=1i64 {
+                let (x, y) = ((c.x as i64 + dx).rem_euclid(size), c.y as i64 + dy);
+                if y < 0 || y >= size {
+                    continue;
+                }
+                let Some(BSlot::Ready(b)) = self.builds.get(&TileId::new(DATA_ZOOM, x as u32, y as u32)) else { continue };
+                if (b.center - centre).length() > max + b.radius {
+                    continue;
+                }
+                for q in &b.net.paths {
+                    if q.hidden || q.bridge || q.len < 12.0 {
+                        continue;
+                    }
+                    let mut s = 6.0;
+                    while s < q.len - 6.0 {
+                        let (p, t) = q.sample(s);
+                        let pos = b.center + p.as_dvec3();
+                        let d = (pos - centre).length();
+                        if d >= min && d <= max {
+                            let toward = if (centre - pos).dot(t.as_dvec3()) >= 0.0 { t } else { -t };
+                            spots.push((pos, bearing_of(pos, toward)));
+                        }
+                        s += 24.0;
+                    }
+                }
+            }
+        }
+        if spots.is_empty() {
+            return None;
+        }
+        let i = ((pick.clamp(0.0, 0.999_999)) * spots.len() as f64) as usize;
+        Some(spots[i.min(spots.len() - 1)])
+    }
+
+    /// The pavement nearest `p` within `reach` m: the middle of the
+    /// sidewalk band, or the verge of a road without one, on the side `p` is
+    /// on. For things put down beside the street.
+    pub fn kerb_spot(&self, p: DVec3, reach: f32) -> Option<DVec3> {
+        let (id, path, s) = self.road_near(p, reach)?;
+        let Some(BSlot::Ready(b)) = self.builds.get(&id) else { return None };
+        let q = b.net.paths.get(path as usize)?;
+        let up = b.center.normalize().as_vec3();
+        let (c, t) = q.sample(s);
+        let right = t.cross(up).normalize_or_zero();
+        let side = if ((p - b.center).as_vec3() - c).dot(right) >= 0.0 { 1.0 } else { -1.0 };
+        let off = q.drive_half + if q.walk { crate::roads::SIDEWALK_W * 0.5 } else { 1.2 };
+        Some(b.center + (c + right * off * side).as_dvec3())
+    }
+}
+
+impl crate::police::PoliceWorld for World {
+    fn road_guide(&self, pos: DVec3, fwd: DVec3, target: DVec3, look: f64) -> Option<DVec3> {
+        World::road_guide(self, pos, fwd, target, look)
     }
 }
 

@@ -27,7 +27,19 @@ pub struct Destination {
     pub name: Option<String>,
 }
 
+/// Marks the game puts on the ground map each frame: dots (lat, lon in
+/// radians, sRGB colour, radius in px), squares, and a search circle (lat,
+/// lon, radius in metres).
+#[derive(Clone, Debug, Default)]
+pub struct Blips {
+    pub dots: Vec<(f64, f64, [u8; 3], f32)>,
+    pub squares: Vec<(f64, f64, [u8; 3])>,
+    pub circle: Option<(f64, f64, f64)>,
+}
+
 pub struct Minimap {
+    /// The police, the pickups and the search area (chase.rs).
+    pub blips: Blips,
     pub visible: bool,
     pub landing_guidance: bool,
     pub heading_up: bool,
@@ -662,6 +674,32 @@ impl Minimap {
                 }
             }
         }
+        // the police, the pickups and where the police are searching.
+        if !aviation && supported {
+            let project = |la: f64, lo: f64| view.project(geo::lon_to_merc_x(lo).rem_euclid(1.0), geo::lat_to_merc_y(la));
+            let px_per_m = (view.n * 256.0) / (2.0 * std::f64::consts::PI * geo::R * view.lat.cos().max(0.02));
+            if let Some((la, lo, r)) = self.blips.circle {
+                let c = project(la, lo);
+                let rp = (r * px_per_m) as f32;
+                painter.circle_filled(c, rp, Color32::from_rgba_unmultiplied(220, 40, 40, 38));
+                painter.circle_stroke(c, rp, Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 80, 80, 170)));
+            }
+            for &(la, lo, c) in &self.blips.squares {
+                let p = project(la, lo);
+                if outline.inside(p) {
+                    let r = egui::Rect::from_center_size(p, Vec2::splat(7.0));
+                    painter.rect_filled(r.expand(1.5), 1.5, Color32::from_black_alpha(170));
+                    painter.rect_filled(r, 1.0, Color32::from_rgb(c[0], c[1], c[2]));
+                }
+            }
+            for &(la, lo, c, size) in &self.blips.dots {
+                let p = project(la, lo);
+                if outline.inside(p) {
+                    painter.circle_filled(p, size + 1.5, Color32::from_black_alpha(180));
+                    painter.circle_filled(p, size, Color32::from_rgb(c[0], c[1], c[2]));
+                }
+            }
+        }
         // the player or aircraft marker.
         if aviation {
             let arrow = [Vec2::new(0.0, -12.0), Vec2::new(8.5, 9.0), Vec2::new(0.0, 4.5), Vec2::new(-8.5, 9.0)];
@@ -693,7 +731,7 @@ impl Minimap {
     }
 
     pub fn new(prefs: &crate::settings::Settings) -> Self {
-        Self { visible: prefs.minimap, landing_guidance: prefs.landing_guidance, heading_up: prefs.minimap_heading_up, zoom: prefs.minimap_zoom,
+        Self { blips: Blips::default(), visible: prefs.minimap, landing_guidance: prefs.landing_guidance, heading_up: prefs.minimap_heading_up, zoom: prefs.minimap_zoom,
             size: Vec2::splat(prefs.minimap_size), bottom: 65.0, top: 0.0, resize_start: 0.0, full: false, full_zoom: prefs.minimap_zoom.saturating_sub(2).max(3), full_center: None, full_scroll: 0.0, destination: None,
             plan: prefs.minimap_plan, maps: HashMap::new(), map_pending: Vec::new(), heading: 0.0, scroll: 0.0, tiles: HashMap::new(), pending: Vec::new(), generation: 0, frame: 0, runway_airports: Vec::new(), runway_center: None, runway_reach: 0.0,
             layers: crate::vfrmap::Layers { airports: prefs.map_airports, navaids: prefs.map_navaids }, tuned: Default::default(), trail: Default::default(), hits: Vec::new() }
