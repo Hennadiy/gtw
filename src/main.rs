@@ -2413,6 +2413,29 @@ impl Game {
         }
     }
 
+    /// Crashes between traffic cars and horns, from where they happen.
+    fn traffic_sounds(&mut self, sounds: &[world::TrafficSound]) {
+        let Some(a) = &self.audio else { return };
+        let right = self.audio_right(self.cam_pos);
+        for s in sounds.iter().take(4) {
+            match *s {
+                world::TrafficSound::Crash { pos, speed } => {
+                    let (gain, _) = audio::emitter_gain_pan(self.cam_pos, right, pos);
+                    let strength = (speed / 9.0).clamp(0.3, 1.5) * gain;
+                    if strength > 0.03 {
+                        a.event(audio::Event::Crash(strength));
+                    }
+                }
+                world::TrafficSound::Horn { pos } => {
+                    let (gain, _) = audio::emitter_gain_pan(self.cam_pos, right, pos);
+                    if gain > 0.05 {
+                        a.event(audio::Event::Horn(gain.min(1.0)));
+                    }
+                }
+            }
+        }
+    }
+
     fn handle_crowd_events(&mut self, events: &[world::CrowdEvent]) {
         use world::CrowdEventKind;
         let right = self.audio_right(self.cam_pos);
@@ -8186,7 +8209,10 @@ impl Game {
         }
         crate::gputime::cpu("world.photo3d_stream");
         if dt > 0.0 {
-            self.world.update_traffic(dt as f32, focus_abs, self.traffic_presence(in_menu));
+            let (_, focus_lon, _) = geo::pos_to_lla(focus_abs);
+            let focus_hour = (self.utc + focus_lon.to_degrees() / 15.0).rem_euclid(24.0) as f32;
+            let sounds = self.world.update_traffic(dt as f32, focus_abs, self.traffic_presence(in_menu), cars::activity(focus_hour));
+            self.traffic_sounds(&sounds);
             // Crowds are a ground feature: stream them when the player is on
             // foot, driving or coming down under a canopy.
             if !in_menu && (self.mode.ground() || self.mode == Mode::Fall) && !self.crashed {
@@ -8618,7 +8644,7 @@ impl Game {
         if !in_menu {
             let local = (self.utc + clon.to_degrees() / 15.0).rem_euclid(24.0);
             let sun_up = geo::enu(cam).2.dot(self.sun_dir());
-            self.world.car_instances(cam, cars::activity(local as f32), sun_up, &mut insts, &mut air_lights);
+            self.world.car_instances(cam, sun_up, &mut insts, &mut air_lights);
             self.n_cars = insts.len();
             self.world.pedestrian_instances(cam, local as f32, &mut insts);
             // The player's car: the one being driven, or the one left behind.

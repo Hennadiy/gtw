@@ -46,10 +46,15 @@ station forecourt or a shopping corner), standing rather than passing through.
 ## Animation
 
 Nearby people use the player's 16-piece `avatar` rig with walk/run/idle motion,
-a per-person height and one of the four clothing palettes. A hit leans the body
-back; a downed or dead body is tipped onto the ground and lowered until its
-lowest vertex touches the pavement. This is the streamlined equivalent of a
-ragdoll: it is rigid, not articulated physics, and is documented as such.
+a per-person height and one of the four clothing palettes. A light hit makes
+the person stagger back. A car hit faster than 4 m/s throws the body
+(`pedestrians::Tumble`): it flies on a ballistic arc with arms and legs
+flailing, turns end over end while fast, slides to a stop on the road and
+settles face up or face down (`avatar::Struck`, sprawl poses lowered until the
+lowest vertex touches the ground). A survivor then gets up through a crouch
+(`RISE_TIME`) and walks back to the pavement; a body hit on a crossing stays
+where it lands instead of snapping to the kerb. This is a posed, rigid-limb
+stand-in for a ragdoll, not articulated physics.
 
 Beyond `FAR_LOD` (55 m) one low-poly body mesh is drawn per person (three
 clothing colours, three draw calls for the whole distant crowd), and beyond
@@ -153,6 +158,9 @@ witnesses report a crime.
 - Street furniture avoidance uses the lamp/signal spacing constants rather
   than the exact mesh furniture, and parked-car avoidance covers the kerbside
   cars the tile already keeps.
-- The down/death pose is a rigid tip-over, not a multi-body ragdoll.
-- Traffic does not brake for people in the zebra: people wait for a gap.
+- Thrown bodies are posed and simulated as one rigid body, not a multi-body
+  ragdoll; they do not bounce off walls or other cars.
+- Traffic brakes for a person or body in its lane (`pedestrians::in_the_road`)
+  and edges past a body slowly, but people still wait for a gap at the zebra
+  rather than claiming right of way.
 - The wanted level is saved with the weapons, but no police respond to it.

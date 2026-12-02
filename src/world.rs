@@ -72,10 +72,21 @@ struct BTile {
 }
 /// How far from the camera a floodlight still lights the ground (m).
 const FLOOD_REACH: f64 = 3000.0;
-/// Every moving car this close to the camera is drawn, whatever the time of
-/// day. All traffic is solid to the player, so a car it can hit must never be
-/// invisible: the activity share thins out only the far ones.
-const CAR_NEAR_DRAW: f64 = 300.0;
+/// A car may come out onto the road or go in (`Car::out`) beyond this
+/// distance from the camera, where a car is a few pixels across (m)...
+const FLIP_FAR: f64 = 650.0;
+/// ...or beyond this one when it is out of the view (m).
+const FLIP_NEAR: f64 = 45.0;
+/// For this long after the focus jumps (a new game, a teleport) cars come
+/// out anywhere, so the streets are full from the first frame (s).
+const TRAFFIC_WARM: f32 = 3.0;
+/// A focus move this large between two traffic steps is a jump (m).
+const TRAFFIC_JUMP: f64 = 1500.0;
+/// Cars within this distance of the focus look out for one another and
+/// crash; beyond it nobody can see them meet (m).
+const TRAFFIC_LOOKOUT: f32 = 600.0;
+/// Crashes between cars are heard within this distance of the focus (m).
+const TRAFFIC_HEAR: f64 = 250.0;
 /// A mast's floodlights: about 1e5 cd on the beam's axis (Globals units, as
 /// the landing lights: cd / 1e4 / pi, times 60), and the beam's half-angle.
 const FLOOD_I: f32 = 1.0e5 / 1.0e4 / std::f32::consts::PI * 60.0;
@@ -176,6 +187,15 @@ pub struct TrafficBody {
     pub half: [f64; 2],
     /// Velocity in the planet frame (m/s).
     pub velocity: DVec3,
+}
+
+/// A traffic noise for the audio mix (planet frame).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum TrafficSound {
+    /// Two cars met at this closing speed (m/s).
+    Crash { pos: DVec3, speed: f32 },
+    /// A car kept waiting by the player sounded its horn.
+    Horn { pos: DVec3 },
 }
 
 /// Where the player is, so that traffic can brake for them.
@@ -467,6 +487,14 @@ pub struct World {
     wanted: Vec<(f32, TileId)>,
     in_view: Vec<bool>,
     frustum: Option<Frustum>,
+    /// the camera the frustum was taken from
+    view_cam: Option<DVec3>,
+    /// where traffic was last stepped around, and how long cars may still
+    /// come out in view after a jump (see `update_traffic`)
+    traffic_focus: Option<DVec3>,
+    traffic_warm: f32,
+    /// the cars setting traffic was last stepped with
+    traffic_share: f32,
     /// (centre, radius) of the most recent craters
     pub craters: Vec<(DVec3, f32)>,
     pub tree_dims: Vec<TreeDim>,
@@ -507,7 +535,7 @@ impl Frustum {
 impl World {
     pub fn new(loader: Loader, max_zoom: u8) -> Self {
         let photo = Some(Box::new(crate::tiles3d::Photo::new(loader.src.google.clone(), Some(loader.src.clone()))));
-        Self { photo, flat: None, loader, tiles: HashMap::default(), builds: HashMap::default(), frame: 0, in_flight: 0, max_zoom, lod_k: 0.62, reach_k: 1.0, city_k: 1.0, tile_cap: 700, spare_builds: 12, max_build_jobs: 12, tree_far: 3200.0, tree_imp_k: 1.0, cars: (1.0, 2200.0, 1100.0), buildings_on: true, draw: Vec::new(), draw_shore: Vec::new(), draw_b: Vec::new(), wanted: Vec::new(), in_view: Vec::new(), frustum: None, craters: Vec::new(), tree_dims: Vec::new(), tick: 0, stats: (0, 0, 0), last_update: None, uploads: VecDeque::new(), fields: HashMap::default(), ocean: crate::ocean::Ocean::new(), crowd_alarms: Vec::new(), crowd_level: 0.0, crowd_pending: Vec::new(), test_traffic: None }
+        Self { photo, flat: None, loader, tiles: HashMap::default(), builds: HashMap::default(), frame: 0, in_flight: 0, max_zoom, lod_k: 0.62, reach_k: 1.0, city_k: 1.0, tile_cap: 700, spare_builds: 12, max_build_jobs: 12, tree_far: 3200.0, tree_imp_k: 1.0, cars: (1.0, 2200.0, 1100.0), buildings_on: true, draw: Vec::new(), draw_shore: Vec::new(), draw_b: Vec::new(), wanted: Vec::new(), in_view: Vec::new(), frustum: None, view_cam: None, traffic_focus: None, traffic_warm: 0.0, traffic_share: 1.0, craters: Vec::new(), tree_dims: Vec::new(), tick: 0, stats: (0, 0, 0), last_update: None, uploads: VecDeque::new(), fields: HashMap::default(), ocean: crate::ocean::Ocean::new(), crowd_alarms: Vec::new(), crowd_level: 0.0, crowd_pending: Vec::new(), test_traffic: None }
     }
 
     /// Tiles wanted but not yet asked for (at most 28 are on their way at once).
@@ -977,11 +1005,11 @@ impl World {
                 let Some(BSlot::Ready(b)) = self.builds.get(&id) else { continue };
                 let up = b.center.normalize().as_vec3();
                 for (i, car) in b.cars.iter().enumerate() {
-                    if b.net.paths.get(car.path as usize).is_none_or(|path| path.hidden) {
+                    if !car.out || b.net.paths.get(car.path as usize).is_none_or(|path| path.hidden) {
                         continue;
                     }
-                    let (rel, dir) = cars::pose(&b.net, car, up);
-                    let pos = b.center + (rel + car.shift).as_dvec3();
+                    let (rel, dir) = cars::drawn(&b.net, car, up);
+                    let pos = b.center + rel.as_dvec3();
                     let d = (pos - p).length();
                     if d > radius || best.as_ref().is_some_and(|(bd, _, _, _)| *bd <= d) {
                         continue;
@@ -1022,11 +1050,11 @@ impl World {
                 }
                 let up = b.center.normalize().as_vec3();
                 for (i, car) in b.cars.iter().enumerate() {
-                    if b.net.paths.get(car.path as usize).is_none_or(|path| path.hidden) {
+                    if !car.out || b.net.paths.get(car.path as usize).is_none_or(|path| path.hidden) {
                         continue;
                     }
-                    let (rel, dir) = cars::pose(&b.net, car, up);
-                    let pos = b.center + (rel + car.shift).as_dvec3();
+                    let (rel, dir) = cars::drawn(&b.net, car, up);
+                    let pos = b.center + rel.as_dvec3();
                     let half = cars::player_geom(car.model).half;
                     if (pos - p).length() > radius + half[1] {
                         continue;
@@ -1491,10 +1519,35 @@ impl World {
 
     /// Drive the traffic on the tiles around a point. `player` is where the
     /// person on foot or the car being driven is, so traffic can brake for them.
-    pub fn update_traffic(&mut self, dt: f32, focus: DVec3, player: Option<PlayerPresence>) {
+    /// `activity` is how busy the roads are at this hour (`cars::activity`).
+    ///
+    /// The time of day and the cars setting decide which cars are out on the
+    /// road (`Car::out`), but a car only comes out or goes in where the camera
+    /// cannot see it: far off, behind the camera, on a tile that is still
+    /// fading in, or just after a jump such as a teleport. Traffic never pops
+    /// into view or vanishes from it.
+    ///
+    /// Returns the crashes between cars, and the horns, near enough to hear.
+    pub fn update_traffic(&mut self, dt: f32, focus: DVec3, player: Option<PlayerPresence>, activity: f32) -> Vec<TrafficSound> {
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
-        let mut exits: Vec<(TileId, cars::Exit, glam::Vec3)> = Vec::new();
+        // A jump, or a change to the cars setting, fills the streets at once.
+        if self.traffic_focus.is_none_or(|f| (f - focus).length() > TRAFFIC_JUMP) || self.traffic_share != self.cars.0 {
+            self.traffic_warm = TRAFFIC_WARM;
+        }
+        self.traffic_focus = Some(focus);
+        self.traffic_share = self.cars.0;
+        self.traffic_warm = (self.traffic_warm - dt).max(0.0);
+        let on = self.cars.0 > 0.0;
+        let share = activity * self.cars.0;
+        let warm = self.traffic_warm > 0.0;
+        let (cam, fr) = (self.view_cam.unwrap_or(focus), self.frustum.clone());
+        let unseen = |pos: DVec3| {
+            let d = (pos - cam).length();
+            d > FLIP_FAR || (d > FLIP_NEAR && fr.as_ref().is_some_and(|f| !f.sphere(pos - cam, 8.0)))
+        };
+        let mut sounds = Vec::new();
+        let mut exits: Vec<(TileId, cars::Exit, glam::Vec3, glam::Vec3)> = Vec::new();
         for (id, slot) in self.builds.iter_mut() {
             let BSlot::Ready(b) = slot else { continue };
             if (b.center - focus).length() > 2600.0 + b.radius {
@@ -1502,11 +1555,40 @@ impl World {
             }
             let up = b.center.normalize().as_vec3();
             if !b.cars.is_empty() {
-                let near = player.filter(|p| (p.pos - b.center).length() <= p.radius() + b.radius + 30.0).map(|p| ((p.pos - b.center).as_vec3(), p.radius() as f32));
+                let near = player.filter(|p| (p.pos - b.center).length() <= p.radius() + b.radius + 30.0).map(|p| cars::Presence { pos: (p.pos - b.center).as_vec3(), radius: p.radius() as f32 });
+                let people: Vec<Vec3> = b.peds.as_deref().map_or(Vec::new(), |peds| peds.iter().filter_map(|p| pedestrians::in_the_road(&b.net, p, up)).collect());
+                let inp = cars::StepIn { dt, up, tick, player: near, focus: Some(((focus - b.center).as_vec3(), TRAFFIC_LOOKOUT)), people: &people };
                 let mut cs = std::mem::take(&mut b.cars);
-                for e in cars::step(&b.net, &mut cs, dt, up, tick, near) {
-                    let was = cars::pose(&b.net, &e.car, up).0;
-                    exits.push((*id, e, was));
+                let res = cars::step(&b.net, &mut cs, &inp);
+                for e in res.exits {
+                    let (was, dir) = cars::drawn(&b.net, &e.car, up);
+                    exits.push((*id, e, was, dir));
+                }
+                for (at, speed) in res.crashes {
+                    let pos = b.center + at.as_dvec3();
+                    if (pos - focus).length() < TRAFFIC_HEAR {
+                        sounds.push(TrafficSound::Crash { pos, speed });
+                    }
+                }
+                sounds.extend(res.horns.into_iter().map(|at| TrafficSound::Horn { pos: b.center + at.as_dvec3() }));
+                // Out or in, where nobody sees it happen. With the cars setting
+                // off nothing is drawn at all, and the choice waits for it to
+                // come back on.
+                let free = warm || b.shown < 1.0;
+                for i in (0..cs.len()).filter(|_| on) {
+                    let want = on && cs[i].rank <= share;
+                    if want == cs[i].out {
+                        continue;
+                    }
+                    let hidden = b.net.paths[cs[i].path as usize].hidden;
+                    let pos = b.center + cars::drawn(&b.net, &cs[i], up).0.as_dvec3();
+                    if !(free || hidden || unseen(pos)) {
+                        continue;
+                    }
+                    if want && !cars::room_for(&b.net, &cs, i, up) {
+                        continue;
+                    }
+                    cs[i].out = want;
                 }
                 b.cars = cs;
             }
@@ -1518,7 +1600,7 @@ impl World {
             }
         }
         let size = 1i64 << DATA_ZOOM;
-        for (from, e, was) in exits {
+        for (from, e, was, dir) in exits {
             let (dx, dy) = match e.edge {
                 1 => (-1, 0),
                 2 => (1, 0),
@@ -1534,17 +1616,19 @@ impl World {
             if let Some(BSlot::Ready(n)) = self.builds.get_mut(&nid) {
                 let up = n.center.normalize().as_vec3();
                 let was_n = ((from_center - n.center).as_vec3()) + was;
-                if let Some(c) = cars::enter(&n.net, car.clone().unwrap(), e.key, up, was_n) {
+                if let Some(c) = cars::enter(&n.net, car.clone().unwrap(), e.key, up, was_n, dir) {
                     n.cars.push(c);
                     car = None;
                 }
             }
-            // Nowhere to go (next tile not loaded, or the road ends at the border): start afresh.
+            // Nowhere to go (next tile not loaded, or the road ends at the
+            // border): it goes in, and comes back unseen somewhere else.
             if let (Some(mut c), Some(BSlot::Ready(b))) = (car, self.builds.get_mut(&from)) {
                 cars::respawn(&b.net, &mut c, tick ^ (e.key as u32));
                 b.cars.push(c);
             }
         }
+        sounds
     }
 
     /// Startle the crowd around a gunshot or explosion (planet frame). This is
@@ -1826,21 +1910,15 @@ impl World {
                 }
                 match pedestrians::lod(d2) {
                     pedestrians::Lod::Near => {
-                        let mut rig = crate::avatar::pose(&crate::avatar::Motion { phase: q.phase, speed: q.speed, forward: q.speed, side: 0.0, time: self.frame as f64 / 60.0 + p.seed as f64, ..Default::default() });
-                        if q.lying > 0.0 {
-                            let rot = glam::Mat4::from_rotation_x(q.lying * std::f32::consts::FRAC_PI_2);
-                            for m in &mut rig.parts {
-                                *m = rot * *m;
-                            }
-                            let low = rig.mesh_low();
-                            let lift = glam::Mat4::from_translation(Vec3::Y * (0.02 - low));
-                            for m in &mut rig.parts {
-                                *m = lift * *m;
-                            }
-                        }
+                        // A struck body: thrown, tumbling, lying or getting
+                        // up, lifted by how high it flies.
+                        let (rig, root) = match q.struck {
+                            Some(k) => (crate::avatar::struck(&k), root + b.center.normalize() * q.lift as f64),
+                            None => (crate::avatar::pose(&crate::avatar::Motion { phase: q.phase, speed: q.speed, forward: q.speed, side: 0.0, time: self.frame as f64 / 60.0 + p.seed as f64, ..Default::default() }), root),
+                        };
                         crate::avatar::instances_scaled(cam, root, q.yaw, &rig, q.style, q.scale, out);
                     }
-                    pedestrians::Lod::Far => pedestrians::far_instance(root, cam, q.yaw, q.style, q.scale, q.lying, out),
+                    pedestrians::Lod::Far => pedestrians::far_instance(root + b.center.normalize() * q.lift as f64, cam, q.yaw, q.style, q.scale, q.lying, out),
                     pedestrians::Lod::Hidden => {}
                 }
             }
@@ -1853,10 +1931,10 @@ impl World {
     /// moving ones that the 3D tiles hide (`photo_car_light`).
     ///
     /// This is also the traffic the physics treats as solid (see
-    /// [`World::traffic_bodies_near`]): the time-of-day share may thin out
-    /// only cars far from the camera, never one close enough to reach the
-    /// player, and Cars: Off draws and collides with none.
-    pub fn car_instances(&self, cam: DVec3, activity: f32, sun: f64, out: &mut Vec<(u32, Inst)>, lights: &mut Vec<crate::airfield::Light>) {
+    /// [`World::traffic_bodies_near`]): only the cars out on the road
+    /// (`Car::out`, chosen out of view by `update_traffic`), and Cars: Off
+    /// draws and collides with none.
+    pub fn car_instances(&self, cam: DVec3, sun: f64, out: &mut Vec<(u32, Inst)>, lights: &mut Vec<crate::airfield::Light>) {
         let fr = self.frustum.as_ref();
         let push = |pos: DVec3, fwd: glam::Vec3, up: glam::Vec3, model: u8, col: [f32; 3], out: &mut Vec<(u32, Inst)>| {
             let o = (pos - cam).as_vec3();
@@ -1871,8 +1949,6 @@ impl World {
         if share <= 0.0 {
             return;
         }
-        // Each car has its own rank: the settings keep the lower share of them.
-        let activity = activity * share;
         for id in &self.draw_b {
             let Some(BSlot::Ready(b)) = self.builds.get(id) else { continue };
             let d = (b.center - cam).length() - b.radius;
@@ -1883,21 +1959,15 @@ impl World {
             let mut streets = None;
             let up = b.center.normalize().as_vec3();
             for (i, c) in b.cars.iter().enumerate() {
-                if b.net.paths[c.path as usize].hidden {
+                // Only the cars out on the road are drawn (and solid): the
+                // time of day and the setting choose them, out of view.
+                if !c.out || b.net.paths[c.path as usize].hidden {
                     continue;
                 }
-                let (p, dir) = cars::pose(&b.net, c, up);
-                let pos = b.center + (p + c.shift).as_dvec3();
+                let (p, fwd) = cars::drawn(&b.net, c, up);
+                let pos = b.center + p.as_dvec3();
                 let d2 = (pos - cam).length_squared();
-                // A car close enough to reach the player is always drawn: the
-                // physics treats every car as solid, and a car that yields or
-                // blocks must be visible. The time-of-day share only thins the
-                // far traffic out of the view.
-                if c.rank > activity && d2 > CAR_NEAR_DRAW * CAR_NEAR_DRAW {
-                    continue;
-                }
                 if d2 < car_far * car_far {
-                    let fwd = if c.dir == glam::Vec3::ZERO { dir } else { c.dir };
                     push(pos, fwd, up, c.model, c.col, out);
                     if let Some(photo) = lit {
                         self.photo_car_light(photo, &mut streets, b, i, c, pos, fwd, cam, lights);
@@ -2000,6 +2070,7 @@ impl World {
         self.draw_b.clear();
         self.in_view.clear();
         self.frustum = Some(fr.clone());
+        self.view_cam = Some(cam);
         let agl = calt - gh;
         if self.buildings_on && agl < 7000.0 && clat.abs() < 1.45 {
             let c = TileId::at(clat, clon, DATA_ZOOM);
@@ -2236,6 +2307,12 @@ impl World {
             let tall = (0..buildings::HCLASS.len()).find(|&c| main[c] > if c == 0 { 0 } else { main[c - 1] }).map_or(1.0, |c| buildings::HCLASS[c].1);
             let cars = cars::spawn(&bd.net, id.x.wrapping_mul(2246822519) ^ id.y.wrapping_mul(3266489917));
             let district = pedestrians::district(&bd.net);
+            // The `--carjack`/`--firefight` test tile is owned by the smoke
+            // run: a streamed tile that was already on its way when the test
+            // tile was put down must not replace it (and its test car).
+            if self.test_traffic == Some(id) {
+                continue;
+            }
             self.builds.insert(id, BSlot::Ready(Box::new(BTile { center: bd.center, radius: bd.radius, gpu: Some(gpu), footprints: bd.footprints, last_used: self.frame, net: bd.net, road_index: bd.road_index, cars, parked: bd.parked, peds: None, district, trees: bd.trees, tree_var: bd.tree_var, chunks: bd.chunks, under: bd.under, cells: bd.cells, near_idx: bd.near_idx, ax: bd.ax, ay: bd.ay, shown: 0.0, mid_t: 0.0, fine_t: 0.0, tall })));
         }
         bytes
@@ -3411,7 +3488,7 @@ mod tests {
     fn run_traffic(w: &mut World, secs: f64, player: Option<PlayerPresence>) {
         let n = (secs * 60.0).round() as usize;
         for _ in 0..n {
-            w.update_traffic(1.0 / 60.0, origin(), player);
+            w.update_traffic(1.0 / 60.0, origin(), player, 1.0);
         }
     }
 
@@ -3596,26 +3673,63 @@ mod tests {
     }
 
     #[test]
-    fn a_close_moving_car_is_drawn_even_when_the_traffic_share_is_low() {
-        // Late at night only a share of the moving cars is drawn by rank, but
-        // every one of them is solid and yields to the player. A car close
-        // enough to reach the player must therefore stay visible, or it is an
-        // invisible obstacle: the user drives up to a car that is not drawn
-        // and is stopped by it.
-        let mut w = traffic_world(5.0);
+    fn cars_come_out_and_go_in_only_out_of_sight() {
+        // Late at night only a share of the cars is out on the road, chosen by
+        // rank. A car that is out and near the camera stays out (drawn and
+        // solid) when the share drops, and one that is not out never appears
+        // in view: both change only where the camera cannot see it happen.
+        let mut w = traffic_world(0.0);
         let id = w.test_traffic.expect("test tile");
-        let Some(BSlot::Ready(b)) = w.builds.get_mut(&id) else { panic!("test tile ready") };
-        b.cars[0].rank = 0.99;
         w.draw_b.push(id);
         // Keep the far-draw limit out of the test's way.
         w.cars = (1.0, 10_000.0, 10_000.0);
-        let mut out = Vec::new();
-        let mut lights = Vec::new();
-        w.car_instances(origin(), 0.1, 1.0, &mut out, &mut lights);
-        assert_eq!(out.len(), 1, "the car next to the player is drawn");
-        out.clear();
-        w.car_instances(origin() + east() * 800.0, 0.1, 1.0, &mut out, &mut lights);
-        assert!(out.is_empty(), "an 800 m car is still thinned out by rank");
+        let set = |w: &mut World, f: &dyn Fn(&mut Car)| {
+            let Some(BSlot::Ready(b)) = w.builds.get_mut(&id) else { panic!("test tile ready") };
+            b.shown = 1.0;
+            f(&mut b.cars[0]);
+        };
+        let drawn = |w: &World| {
+            let (mut out, mut lights) = (Vec::new(), Vec::new());
+            w.car_instances(origin(), 1.0, &mut out, &mut lights);
+            let mut bodies = Vec::new();
+            w.traffic_bodies_near(origin(), 100.0, &mut bodies);
+            assert_eq!(out.len(), bodies.len(), "what is drawn is what is solid");
+            out.len()
+        };
+        let step = |w: &mut World, activity: f32, secs: f64| {
+            for _ in 0..(secs * 60.0) as usize {
+                w.update_traffic(1.0 / 60.0, origin(), None, activity);
+            }
+        };
+        // Past the warm-up after the first step, with the camera on the car.
+        step(&mut w, 1.0, 4.0);
+        w.view_cam = Some(origin());
+        set(&mut w, &|c| c.rank = 0.99);
+        assert_eq!(drawn(&w), 1);
+        step(&mut w, 0.1, 1.0);
+        assert_eq!(drawn(&w), 1, "the car next to the camera stays out");
+        // The camera goes far off: now the car may go in.
+        w.view_cam = Some(origin() + east() * 800.0);
+        step(&mut w, 0.1, 0.1);
+        w.view_cam = Some(origin());
+        assert_eq!(drawn(&w), 0, "it went in where nobody saw");
+        // A car that is in and ranked out does not appear in front of the
+        // camera, but does once the camera is away.
+        set(&mut w, &|c| c.rank = 0.0);
+        step(&mut w, 1.0, 1.0);
+        assert_eq!(drawn(&w), 0, "no car pops into view");
+        w.view_cam = Some(origin() + east() * 800.0);
+        step(&mut w, 1.0, 0.1);
+        w.view_cam = Some(origin());
+        assert_eq!(drawn(&w), 1, "it came out unseen");
+        // The cars setting going off and back on (the quality scaler can do
+        // this) does not leave the car in front of the camera hidden.
+        w.cars.0 = 0.0;
+        step(&mut w, 1.0, 0.5);
+        assert_eq!(drawn(&w), 0, "nothing is drawn with cars off");
+        w.cars.0 = 1.0;
+        step(&mut w, 1.0, 0.1);
+        assert_eq!(drawn(&w), 1, "the car is back when they come back on");
     }
 
     #[test]

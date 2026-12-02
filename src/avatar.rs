@@ -1085,6 +1085,125 @@ fn car_recovery(m: &Motion, progress: f32) -> Angles {
     blend(down, locomotion(m), smooth(0.48, 1.0, p))
 }
 
+/// A pedestrian who has been struck: thrown by a car, knocked down by a
+/// shot, lying in the road, or getting back up. The pedestrian simulation
+/// works out the body's motion; this is only the shape it is drawn in.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct Struck {
+    /// Head over heels (rad, about the body's left axis): positive pitches it
+    /// face down, so -π/2 lies on the back and +π/2 on the front.
+    pub spin: f32,
+    /// About the spine (rad), turning the body over as it rolls.
+    pub roll: f32,
+    /// 0..1: flailing, as in the air or tumbling fast.
+    pub air: f32,
+    /// 0..1: drawn up into a crouch, on the way back up.
+    pub crouch: f32,
+    /// 0..1: standing again (also a stagger that does not go down).
+    pub stand: f32,
+    /// Seconds since the blow, for the flailing.
+    pub t: f32,
+    /// Lie and flail the other way round, so two bodies differ.
+    pub mirror: bool,
+}
+
+/// Arms thrown up and out, the legs swept from under the body and kicking:
+/// a body in the air after a car has hit it.
+fn flail(t: f32) -> Angles {
+    let w = |f: f32, p: f32| (t * f + p).sin();
+    Angles {
+        legs: [
+            Leg { hip: -0.75 + 0.35 * w(7.0, 0.0), knee: 0.95 + 0.35 * w(9.0, 1.0), ankle: 0.25, yaw: 0.1, out: 0.28 },
+            Leg { hip: 0.25 + 0.4 * w(6.0, 2.0), knee: 0.55 + 0.3 * w(8.0, 0.5), ankle: 0.15, yaw: -0.1, out: 0.34 },
+        ],
+        arms: [Arm { swing: -2.3 + 0.5 * w(8.0, 0.3), out: 1.05, elbow: -0.55 }, Arm { swing: -1.35 + 0.55 * w(7.0, 2.2), out: 1.35, elbow: -0.85 }],
+        lean: -0.25,
+        twist: 0.22 * w(3.0, 0.0),
+        tilt: 0.15,
+        sway: 0.0,
+        head: 0.35,
+        rise: 0.0,
+        shift: 0.0,
+    }
+}
+
+/// Limp on the ground: arms flung out along it, one leg straight and one
+/// bent. Face up the bent knee stands up and the head falls back; face down
+/// the arms lie flat beside the head and a shin is lifted off the ground,
+/// so in neither case is the body propped up on a limb.
+fn sprawl(face_down: bool) -> Angles {
+    if face_down {
+        Angles {
+            legs: [Leg { hip: 0.06, knee: 0.15, ankle: 0.55, yaw: 0.2, out: 0.24 }, Leg { hip: 0.12, knee: 0.85, ankle: 0.4, yaw: -0.1, out: 0.12 }],
+            arms: [Arm { swing: 0.12, out: 1.45, elbow: -0.15 }, Arm { swing: 0.35, out: 0.5, elbow: -0.1 }],
+            lean: -0.04,
+            twist: 0.12,
+            tilt: 0.1,
+            sway: 0.0,
+            head: 0.12,
+            rise: 0.0,
+            shift: 0.0,
+        }
+    } else {
+        Angles {
+            legs: [Leg { hip: -0.08, knee: 0.18, ankle: 0.45, yaw: 0.25, out: 0.26 }, Leg { hip: -0.55, knee: 1.05, ankle: 0.3, yaw: -0.15, out: 0.08 }],
+            arms: [Arm { swing: -0.15, out: 1.4, elbow: -0.35 }, Arm { swing: -0.05, out: 0.55, elbow: -0.25 }],
+            lean: 0.05,
+            twist: 0.18,
+            tilt: 0.12,
+            sway: 0.0,
+            head: 0.3,
+            rise: 0.0,
+            shift: 0.0,
+        }
+    }
+}
+
+/// Knees drawn up and hands to the ground: halfway between lying and
+/// standing, sitting up from the back or pushing up from the front.
+fn crouch() -> Angles {
+    Angles {
+        legs: [Leg { hip: -1.55, knee: 2.05, ankle: -0.35, yaw: 0.0, out: 0.16 }, Leg { hip: -1.35, knee: 1.9, ankle: -0.3, yaw: 0.0, out: 0.12 }],
+        arms: [Arm { swing: -0.55, out: 0.35, elbow: -0.5 }, Arm { swing: -0.75, out: 0.3, elbow: -0.6 }],
+        lean: 0.45,
+        twist: 0.0,
+        tilt: 0.0,
+        sway: 0.0,
+        head: -0.15,
+        rise: -0.2,
+        shift: 0.0,
+    }
+}
+
+fn mirrored(a: Angles) -> Angles {
+    let leg = |l: Leg| Leg { yaw: -l.yaw, ..l };
+    Angles { legs: [leg(a.legs[1]), leg(a.legs[0])], arms: [a.arms[1], a.arms[0]], twist: -a.twist, tilt: -a.tilt, sway: -a.sway, ..a }
+}
+
+/// The rig of a struck pedestrian. The body turns about its hips by `spin`
+/// and `roll`, and is then set down so that its lowest point (a shoulder, a
+/// heel, a hand) is on the ground: the caller lifts it by how high the body
+/// is above the ground.
+pub fn struck(s: &Struck) -> RigPose {
+    // Which way the front faces once the spin and roll lay it down.
+    let down = s.spin.sin() * s.roll.cos();
+    let mut a = blend(sprawl(false), sprawl(true), smooth(-0.35, 0.35, down));
+    a = blend(a, crouch(), s.crouch);
+    a = blend(a, locomotion(&Motion::default()), s.stand);
+    a = blend(a, flail(s.t), s.air);
+    if s.mirror {
+        a = mirrored(a);
+    }
+    let mut rig = build(&a);
+    let pivot = HIP_Y + a.rise;
+    let turn = at(0.0, pivot, a.shift) * rx(s.spin) * ry(s.roll) * at(0.0, -pivot, -a.shift);
+    for part in rig.parts.iter_mut() {
+        *part = turn * *part;
+    }
+    ground_contact(&mut rig, 0.012, 1.0);
+    rig
+}
+
 fn blend_angle(a: f32, b: f32, k: f32) -> f32 {
     let d = (b - a + PI).rem_euclid(TAU) - PI;
     a + d * k
@@ -1832,6 +1951,31 @@ mod tests {
         }
         assert_eq!(palette(0), palette(255));
         assert_ne!(palette(0), palette(1));
+    }
+
+    /// A struck body lies flat on the ground on its back or front, is never
+    /// below the ground however it turns in the air, and stands as tall as
+    /// anyone once back up.
+    #[test]
+    fn struck_bodies_lie_on_the_ground_and_stand_back_up() {
+        let head = |r: &RigPose| r.parts[HEAD].transform_point3(Vec3::ZERO).y;
+        use std::f32::consts::FRAC_PI_2;
+        for spin in [-FRAC_PI_2, FRAC_PI_2, FRAC_PI_2 + TAU] {
+            for mirror in [false, true] {
+                let rig = struck(&Struck { spin, mirror, ..Default::default() });
+                assert!(rig.is_finite());
+                assert!((rig.mesh_low() - 0.012).abs() < 1e-3, "spin {spin}: on the ground");
+                assert!(head(&rig) < 0.45, "spin {spin}: lying, head at {:.2} m", head(&rig));
+            }
+        }
+        for i in 0..40 {
+            let k = Struck { spin: i as f32 * 0.37 - 7.0, roll: i as f32 * 0.21, air: (i % 3) as f32 * 0.5, t: i as f32 * 0.05, ..Default::default() };
+            let rig = struck(&k);
+            assert!(rig.is_finite() && (rig.mesh_low() - 0.012).abs() < 1e-3, "{k:?}");
+        }
+        let standing = head(&pose(&Motion::default()));
+        let up = struck(&Struck { stand: 1.0, ..Default::default() });
+        assert!((head(&up) - standing).abs() < 0.05, "back up: head at {:.2} m against {standing:.2}", head(&up));
     }
 
     #[test]
