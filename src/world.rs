@@ -2104,7 +2104,12 @@ impl World {
                             self.uploads.push_back(Upload { id, data: Box::new(bd), gpu, part: 0, off: 0 });
                         }
                         Err(_) => {
-                            self.builds.remove(&id);
+                            // The `--carjack`/`--firefight` test tile is owned by
+                            // the smoke run: a building tile that failed on its
+                            // way in must not take the test car with it.
+                            if self.test_traffic != Some(id) {
+                                self.builds.remove(&id);
+                            }
                         }
                     }
                 }
