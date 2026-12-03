@@ -25,6 +25,15 @@ those s coordinates, and waits at the kerb if a moving car is within reach of
 the zebra. The body position comes from `Path::sample`/`Path::alt`, so feet stay
 on the ribbon the roads are drawn on; there is no fall through a loading tile.
 
+A walker's lateral offset and pavement side are measured to the right of the
+way they walk. Turning round (a dead end, or fleeing gunfire) flips both with
+the direction (`turn_round`), and changing paths at a junction re-measures
+them against the new path from where the body stands, putting any remainder
+along the path into the shove they walk off (`settle_onto_path`). Nobody
+moves more than one step's distance in a frame: before this, a walker
+turning left at a corner, or turning round to flee, was mirrored onto the far
+pavement in a single frame.
+
 ## Streaming, density and the daily rhythm
 
 `World::update_crowds` is called on the ground (walking, driving, or falling).
@@ -37,8 +46,14 @@ roads, minor streets, footpaths and junctions): downtown, shopping,
 residential, park, industrial or rural. Its `crowd_scale` sets how much of the
 nominal crowd the district fields. `pedestrians::activity(hour, district)`
 gives a 0..1 share through the day; as with traffic, each person has a rank and
-the share thins the far crowd. Someone within 65 m of the camera is always
-drawn, so the player can never bump into an invisible body. Spawned groups of
+the share thins the far crowd. Someone within 65 m of the player is always
+drawn, so the player can never bump into an invisible body; someone already
+drawn stays until 85 m. Whether a person is drawn (`Ped::shown`) is decided in
+`update_crowds` and changes only where the camera cannot see it happen:
+behind it, beyond the crowd's draw distance, on a tile still fading in, or
+just after a jump. People used to be thinned by distance from the camera at
+draw time, so anyone near the 65 m line blinked in and out as the mouse swung
+the camera round the player. Spawned groups of
 two or three make shopping streets and park paths read as social. About a fifth
 of groups gather at junction corners (the nearest thing this map data has to a
 station forecourt or a shopping corner), standing rather than passing through.
@@ -46,10 +61,15 @@ station forecourt or a shopping corner), standing rather than passing through.
 ## Animation
 
 Nearby people use the player's 16-piece `avatar` rig with walk/run/idle motion,
-a per-person height and one of the four clothing palettes. A hit leans the body
-back; a downed or dead body is tipped onto the ground and lowered until its
-lowest vertex touches the pavement. This is the streamlined equivalent of a
-ragdoll: it is rigid, not articulated physics, and is documented as such.
+a per-person height and one of the four clothing palettes. A light hit makes
+the person stagger back. A car hit faster than 4 m/s throws the body
+(`pedestrians::Tumble`): it flies on a ballistic arc with arms and legs
+flailing, turns end over end while fast, slides to a stop on the road and
+settles face up or face down (`avatar::Struck`, sprawl poses lowered until the
+lowest vertex touches the ground). A survivor then gets up through a crouch
+(`RISE_TIME`) and walks back to the pavement; a body hit on a crossing stays
+where it lands instead of snapping to the kerb. This is a posed, rigid-limb
+stand-in for a ragdoll, not articulated physics.
 
 Beyond `FAR_LOD` (55 m) one low-poly body mesh is drawn per person (three
 clothing colours, three draw calls for the whole distant crowd), and beyond
@@ -74,18 +94,25 @@ tiles:
   disturbance and call for help;
 - an impact or death: people nearby flee or gather and call; the first helper
   emits a call;
-- police: people stop and watch for a few seconds (there is no police force in
-  this checkout; this is the hook);
+- police: people stop and watch for a few seconds when officers get out of a
+  car nearby (`World::crowd_police`);
 - a car approaching at more than 8 m/s: someone close and in its path starts to
   flee.
+
+A traffic car that comes under fire stops for good, and its driver gets out
+and runs (`World::traffic_driver_flees`, `pedestrians::escapee`): a fleeing
+person starts at the door on the side away from the shooter and runs along
+the road away from them, angling onto the pavement as a knocked-down walker
+returns to it. Parked cars have nobody in them. An abandoned car taken off
+the road out of view comes back as an ordinary car with a driver.
 
 The aircraft's ground blasts and the player's ground weapons call
 `World::crowd_gunfire`. The ground weapons hit people through
 `World::crowd_ray`/`crowd_shoot` and blasts through `World::crowd_blast`, all on
 the crowd's own damage path (see [weapons.md](weapons.md)). `World::crowd_police`
-is ready for a police system. A witness event feeds `Game::crowd_wanted`, shown
-as a "Wanted" line in the ground HUD. It decays after 30 s and is saved with
-the weapons; no police chase is implemented.
+is called when officers deploy. Impacts, deaths and witness events are crimes
+on the wanted level (`Game::crime`), which brings the police; see
+[police.md](police.md).
 
 ## Impacts, damage and death
 
@@ -124,15 +151,23 @@ and measures 0.09 ms/tick, and drawing 120 of them all at near LOD costs about
 ## Controls
 
 There are no new key or gamepad bindings and no new clickable controls: the
-crowd is ambient. The only user-facing addition is the Wanted line when
-witnesses report a crime.
+crowd is ambient. Crimes the crowd sees raise the wanted stars (see
+[police.md](police.md)).
 
 ## Verification
 
 - `cargo test pedestrians::tests` covers sidewalk/kerb clamping, crossing at
   the painted zebra, stable group avoidance, gunfire/help reactions, traffic
   impacts and witness events, the weapon/police hooks, turning at nodes, the
-  time-of-day curve, and a 100+ pedestrian LOD/frame-budget check.
+  time-of-day curve, and a 100+ pedestrian LOD/frame-budget check;
+  `nobody_jumps_at_a_junction_a_dead_end_or_when_fleeing` walks a crowd round
+  an L-shaped corner with gunfire for 80 s and fails on any jump over 0.6 m
+  in a frame (it fails with an 11.8 m jump without the fix), and
+  `a_driver_escapes_from_the_door_onto_the_pavement_and_away` checks an
+  escaping driver.
+- `world::tests::the_night_thins_the_crowd_only_where_nobody_is_looking` and
+  `a_car_under_fire_stops_for_good_and_its_driver_runs` cover thinning out of
+  view and the abandoned car.
 - `cargo test world::tests::a_crowd` and the `pedestrian` world tests cover
   spawn/despawn at streaming distance, finite near/far instances, and a driven
   car hurting a pedestrian.
@@ -148,11 +183,14 @@ witnesses report a crime.
 - OSM land use and transit stations are not available in `BuildingData`; the
   district mix is inferred from the road network, there is no explicit station
   crowd, and junction groups stand in for public-space gatherings.
-- The crowd reacts to aircraft ground blasts and the player's ground weapons,
-  but there is no police force yet.
+- The crowd reacts to aircraft ground blasts and the player's ground weapons.
+  Police rounds pass through people, and police cars do not hurt them.
 - Street furniture avoidance uses the lamp/signal spacing constants rather
   than the exact mesh furniture, and parked-car avoidance covers the kerbside
   cars the tile already keeps.
-- The down/death pose is a rigid tip-over, not a multi-body ragdoll.
-- Traffic does not brake for people in the zebra: people wait for a gap.
-- The wanted level is saved with the weapons, but no police respond to it.
+- Thrown bodies are posed and simulated as one rigid body, not a multi-body
+  ragdoll; they do not bounce off walls or other cars.
+- Traffic brakes for a person or body in its lane (`pedestrians::in_the_road`)
+  and edges past a body slowly, but people still wait for a gap at the zebra
+  rather than claiming right of way.
+- The wanted level is saved with the weapons; the police and pickups are not.

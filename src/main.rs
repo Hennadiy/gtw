@@ -23,6 +23,10 @@ mod damage;
 mod destruct;
 mod fetch;
 mod firefight;
+mod chase;
+mod pickups;
+mod police;
+mod wanted;
 mod frame_pacer;
 mod fsr3;
 mod fsr4;
@@ -226,6 +230,7 @@ fn saved_car(v: &vehicle::Vehicle) -> save::SavedCar {
         speed: v.speed(),
         health: v.damage.health,
         damage: v.damage.crumple,
+        police: v.police,
     }
 }
 
@@ -613,6 +618,8 @@ struct Args {
     carjack: bool,
     /// --firefight: shoot a car until it goes up, then fire a rocket, for the smoke run
     firefight: bool,
+    /// --police: get busted, fight the police and lose them, for the smoke run
+    police: bool,
     /// --crowd-check: run the deterministic pedestrian navigation/impact/
     /// gunfire check headless and exit (see `pedestrians::self_check`)
     crowd_check: bool,
@@ -629,7 +636,7 @@ struct Args {
     no_save: bool,
 }
 
-const CLI_USAGE: &str = "gtw [--version] [--menu | --no-menu] [--start foot|car|plane] [--flat] [--carjack] [--firefight] [--crowd-check] [--bailout SECONDS] [--car-bailout SECONDS] [--quick-car SECONDS] [--no-save] [--menu-screen main|fly|aircraft|settings] [--menu-view LAT,LON,ALT_M] [--hangar mine|download[:FOLDER]] [--place \"city or address\"] [--lat D --lon D] [--alt M | --agl M] [--heading DEG] [--speed KT] [--time HOURS] [--time-rate X] [--day 0..364] [--clouds 0..1] [--storms 0..1] [--alto 0..1] [--wind KT,FROM_DEG] [--haze 0.2..40] [--rain 0..1] [--rain-at KM,BEARING] [--wet 0..1] [--birds off|low|medium|high] [--flock gull|crow|starling|buzzard|goose,KM[,BEARING[,AGL_M]]] [--snow auto|off|always] [--weather [clear|fair|hazy|overcast|windy|storm]] [--storm-at KM,BEARING[,RADIUS_KM][,shower|thunder|severe|supercell]] [--squall-at KM,BEARING[,LENGTH_KM]] [--strike cg|ic,KM,BEARING@SECONDS] [--flight-menu SECONDS] [--pause-menu flight|places|radio|weather|game|settings[:SECTION]|controls|failures[@SECONDS]] [--settings general|graphics|sound|camera|controls|map] [--airport CODE [--runway 28L] [--approach]] [--aircraft KEY] [--max-zoom 8..19] [--cockpit | --tail-view] [--fov DEG] [--no-vsync] [--no-taa] [--graphics very-low|low|medium|high|ultra] [--storm-quality low|medium|high|ultra] [--contrails | --no-contrails] [--dynamic FPS] [--render-scale 0.35..2] [--upscaler bilinear|fsr1|fsr3|fsr4] [--fsr4-install] [--headless] [--minimap plan|satellite] [--minimap-up north|heading] [--full-map] [--fps-log] [--bench SECONDS] [--mute] [--lang CODE] [--fuel 0..1] [--cold] [--arcade] [--mcp | --no-mcp] [--mcp-port PORT] [--offline] [--imagery URL_TEMPLATE] [--google | --no-google] [--photoreal | --no-photoreal] [--photo-detail low|medium|high|ultra] [--no-pave] [--google-key KEY] [--hold SECONDS] [--no-scenery] [--surface-probe LAT,LON] [--livery N] [--still] [--boost-at SECONDS] [--stage-at SECONDS] [--engines GROUP] [--ship] [--damage ...]";
+const CLI_USAGE: &str = "gtw [--version] [--menu | --no-menu] [--start foot|car|plane] [--flat] [--carjack] [--firefight] [--police] [--crowd-check] [--bailout SECONDS] [--car-bailout SECONDS] [--quick-car SECONDS] [--no-save] [--menu-screen main|fly|aircraft|settings] [--menu-view LAT,LON,ALT_M] [--hangar mine|download[:FOLDER]] [--place \"city or address\"] [--lat D --lon D] [--alt M | --agl M] [--heading DEG] [--speed KT] [--time HOURS] [--time-rate X] [--day 0..364] [--clouds 0..1] [--storms 0..1] [--alto 0..1] [--wind KT,FROM_DEG] [--haze 0.2..40] [--rain 0..1] [--rain-at KM,BEARING] [--wet 0..1] [--birds off|low|medium|high] [--flock gull|crow|starling|buzzard|goose,KM[,BEARING[,AGL_M]]] [--snow auto|off|always] [--weather [clear|fair|hazy|overcast|windy|storm]] [--storm-at KM,BEARING[,RADIUS_KM][,shower|thunder|severe|supercell]] [--squall-at KM,BEARING[,LENGTH_KM]] [--strike cg|ic,KM,BEARING@SECONDS] [--flight-menu SECONDS] [--pause-menu flight|places|radio|weather|game|settings[:SECTION]|controls|failures[@SECONDS]] [--settings general|graphics|sound|camera|controls|map] [--airport CODE [--runway 28L] [--approach]] [--aircraft KEY] [--max-zoom 8..19] [--cockpit | --tail-view] [--fov DEG] [--no-vsync] [--no-taa] [--graphics very-low|low|medium|high|ultra] [--storm-quality low|medium|high|ultra] [--contrails | --no-contrails] [--dynamic FPS] [--render-scale 0.35..2] [--upscaler bilinear|fsr1|fsr3|fsr4] [--fsr4-install] [--headless] [--minimap plan|satellite] [--minimap-up north|heading] [--full-map] [--fps-log] [--bench SECONDS] [--mute] [--lang CODE] [--fuel 0..1] [--cold] [--arcade] [--mcp | --no-mcp] [--mcp-port PORT] [--offline] [--imagery URL_TEMPLATE] [--google | --no-google] [--photoreal | --no-photoreal] [--photo-detail low|medium|high|ultra] [--no-pave] [--google-key KEY] [--hold SECONDS] [--no-scenery] [--surface-probe LAT,LON] [--livery N] [--still] [--boost-at SECONDS] [--stage-at SECONDS] [--engines GROUP] [--ship] [--damage ...]";
 
 fn parse_args() -> Args {
     let v: Vec<String> = std::env::args().skip(1).collect();
@@ -743,6 +750,7 @@ fn parse_args_from(v: &[String]) -> Result<Args, String> {
         flat: false,
         carjack: false,
         firefight: false,
+        police: false,
         crowd_check: false,
         bailout: None,
         car_bailout: None,
@@ -842,6 +850,10 @@ fn parse_args_from(v: &[String]) -> Result<Args, String> {
             }
             "--flat" => {
                 a.flat = true;
+                used = 1;
+            }
+            "--police" => {
+                a.police = true;
                 used = 1;
             }
             "--firefight" => {
@@ -1757,10 +1769,8 @@ struct Game {
     name_rx: Option<std::sync::mpsc::Receiver<String>>,
     last_click: f64,
     n_cars: usize,
-    /// The player-facing wanted hook fed by crowd witnesses. There is no
-    /// police force in this checkout yet (see `pedestrians::self_check`).
-    crowd_wanted: f32,
-    crowd_wanted_t: f64,
+    /// The wanted stars, the police and the pickups (chase.rs).
+    law: chase::Law,
     /// The ground weapons, rockets in flight and wrecks (firefight.rs).
     arms: firefight::Arms,
     /// hand-made scenery objects drawn last frame (for the credits)
@@ -2277,7 +2287,7 @@ impl Game {
             character,
             menu, menu_go: args.menu_go, heading: args.heading.to_radians(), destr: destruct::Destruction::new(secs.to_bits()),
             sheds: damage::Sheds::default(), fx_anchor: plane.pos, fx_shift: DVec3::ZERO, smoke_acc: 0.0, flash: Vec::new(), airport_note: (String::new(), -100.0), weapon_flash: None, damage_spec: args.damage.clone(), wreck_dirty: false, wreck_t: 0.0, wreck_seen: 0.0,
-            start_rx: None, loading: None, name_rx: None, last_click: -10.0, n_cars: 0, crowd_wanted: 0.0, crowd_wanted_t: -100.0, arms: firefight::Arms::new(args.firefight), n_scenery: 0, skyglow: Default::default(), snowmap: Default::default(), snowtrack: Default::default(), birds: birds::Birds::with_flocks(args.flocks.clone()), birds_level: args.birds, contrails: contrails::Contrails::new(), contrail_draw: contrails::DrawData::default(), bird_insts: 0, bird_shape: ("", birds::Shape::default()), gauges: gauges::Gauges::new(&plane, secs.to_bits()), glass, lightning, rain_field: storm::RainField::default(), cam_rain: 0.0, cam_hail: 0.0, snow_field: storm::RainField::default(), cam_snow: start_snow, cam_blow: 0.0, fresh: snow::Fresh::default(), fresh_line: 0.0, storm_adapt: 0.0, city_adapt: 0.0, city_probe: None, plane, weapons,
+            start_rx: None, loading: None, name_rx: None, last_click: -10.0, n_cars: 0, law: chase::Law::new(args.police), arms: firefight::Arms::new(args.firefight), n_scenery: 0, skyglow: Default::default(), snowmap: Default::default(), snowtrack: Default::default(), birds: birds::Birds::with_flocks(args.flocks.clone()), birds_level: args.birds, contrails: contrails::Contrails::new(), contrail_draw: contrails::DrawData::default(), bird_insts: 0, bird_shape: ("", birds::Shape::default()), gauges: gauges::Gauges::new(&plane, secs.to_bits()), glass, lightning, rain_field: storm::RainField::default(), cam_rain: 0.0, cam_hail: 0.0, snow_field: storm::RainField::default(), cam_snow: start_snow, cam_blow: 0.0, fresh: snow::Fresh::default(), fresh_line: 0.0, storm_adapt: 0.0, city_adapt: 0.0, city_probe: None, plane, weapons,
             airport_rx: None, hold_spot: None, bench: args.bench.map(Bench::new),
             prefs_lang: args.lang.or(prefs.lang),
             prefs_t: 0.0,
@@ -2431,8 +2441,28 @@ impl Game {
         let hour = (self.utc + lon.to_degrees() / 15.0).rem_euclid(24.0) as f32;
         let events = self.world.update_crowds(dt as f32, focus, hour, self.crowd_player());
         self.handle_crowd_events(&events);
-        if self.real - self.crowd_wanted_t > 30.0 {
-            self.crowd_wanted = 0.0;
+    }
+
+    /// Crashes between traffic cars and horns, from where they happen.
+    fn traffic_sounds(&mut self, sounds: &[world::TrafficSound]) {
+        let Some(a) = &self.audio else { return };
+        let right = self.audio_right(self.cam_pos);
+        for s in sounds.iter().take(4) {
+            match *s {
+                world::TrafficSound::Crash { pos, speed } => {
+                    let (gain, _) = audio::emitter_gain_pan(self.cam_pos, right, pos);
+                    let strength = (speed / 9.0).clamp(0.3, 1.5) * gain;
+                    if strength > 0.03 {
+                        a.event(audio::Event::Crash(strength));
+                    }
+                }
+                world::TrafficSound::Horn { pos } => {
+                    let (gain, _) = audio::emitter_gain_pan(self.cam_pos, right, pos);
+                    if gain > 0.05 {
+                        a.event(audio::Event::Horn(gain.min(1.0)));
+                    }
+                }
+            }
         }
     }
 
@@ -2467,8 +2497,7 @@ impl Game {
                 }
                 CrowdEventKind::Impact { by_player, damage, .. } => {
                     if by_player {
-                        self.crowd_wanted = (self.crowd_wanted + 0.5).min(5.0);
-                        self.crowd_wanted_t = self.real;
+                        self.crime(wanted::Crime::Assault, e.pos);
                         if self.mode == Mode::Drive {
                             let side = self.vehicle.as_ref().map_or(0.0, |v| v.yaw.sin() as f32);
                             if let Some(v) = self.vehicle.as_mut() {
@@ -2481,8 +2510,7 @@ impl Game {
                 }
                 CrowdEventKind::Died { by_player, cause, .. } => {
                     if by_player {
-                        self.crowd_wanted = (self.crowd_wanted + 1.5).min(5.0);
-                        self.crowd_wanted_t = self.real;
+                        self.crime(wanted::Crime::Murder, e.pos);
                         self.status = t!("ground.crowd_witnessed").into();
                         self.status_until = self.real + 3.0;
                         self.flash.push((t!("ground.crowd_witnessed").to_string(), self.real));
@@ -2499,8 +2527,7 @@ impl Game {
                     }
                 }
                 CrowdEventKind::Witness { by_player: true, .. } => {
-                    self.crowd_wanted = (self.crowd_wanted + 0.5).min(5.0);
-                    self.crowd_wanted_t = self.real;
+                    self.crime(wanted::Crime::Witness, e.pos);
                 }
                 CrowdEventKind::Witness { by_player: false, .. } => {}
             }
@@ -2589,11 +2616,21 @@ impl Game {
                 if self.character.car_bailout.is_some() {
                     return;
                 }
-                // The car left behind first, then a moving car being flagged
-                // down, then a parked one at the kerb, then an aircraft.
+                // Nor is treading water: swim ashore first.
+                if self.character.swimming {
+                    self.status = t!("ground.swimming").into();
+                    self.status_until = self.real + 2.0;
+                    return;
+                }
+                // The car left behind first, then a police car, then a moving
+                // car being flagged down, then a parked one at the kerb, then
+                // an aircraft.
                 if let Some(v) = self.last_car.as_ref().filter(|v| (v.pos - self.character.pos).length() < 4.0) {
                     let v = v.clone();
                     return self.enter_car(v);
+                }
+                if self.steal_police_car() {
+                    return;
                 }
                 if let Some(car) = self.world.take_traffic_car(self.character.pos, TALK_RADIUS) {
                     let model = car.model.min(cars::N_MODELS as u8 - 1);
@@ -2641,8 +2678,12 @@ impl Game {
         self.status_until = self.real + 1.5;
     }
 
-    /// Sound the car's horn, and say so on the HUD.
+    /// Sound the car's horn, and say so on the HUD. In a police car the
+    /// horn switches the siren instead.
     fn honk(&mut self) {
+        if self.toggle_siren() {
+            return;
+        }
         self.status = t!("ground.horn").into();
         self.status_until = self.real + 1.0;
         if let Some(a) = &self.audio {
@@ -2686,7 +2727,9 @@ impl Game {
     }
 
     /// Get into `v`, which becomes the active car.
-    fn enter_car(&mut self, v: vehicle::Vehicle) {
+    fn enter_car(&mut self, mut v: vehicle::Vehicle) {
+        // (whoever drove it before: a police car handles plainly until then)
+        v.arcade = true;
         self.cam_yaw = v.yaw;
         self.cam_pitch = 0.0;
         self.cam_pos = v.pos;
@@ -2697,6 +2740,7 @@ impl Game {
         self.character.air = 0.0;
         self.character.fall = None;
         self.character.car_bailout = None;
+        self.character.swimming = false;
         self.mode = Mode::Drive;
         self.vehicle = Some(v);
         self.last_car = None;
@@ -2715,7 +2759,14 @@ impl Game {
                 if self.character.car_bailout.is_some() || self.character.fall.is_some() {
                     return;
                 }
-                if let Some(v) = self.last_car.as_ref().filter(|v| (v.pos - self.character.pos).length() < QUICK_CAR_REUSE) {
+                // Nor is treading water: swim ashore first.
+                if self.character.swimming {
+                    self.status = t!("ground.swimming").into();
+                    self.status_until = self.real + 2.0;
+                    return;
+                }
+                // (a car left in the water has gone, or is going, down)
+                if let Some(v) = self.last_car.as_ref().filter(|v| !v.water && (v.pos - self.character.pos).length() < QUICK_CAR_REUSE) {
                     let v = v.clone();
                     return self.enter_car(v);
                 }
@@ -3026,11 +3077,15 @@ impl Game {
             }
             self.status = t!("ground.water_landing").into();
             self.status_until = self.real + 6.0;
-            // Swimming is a separate feature: the body is washed ashore at
-            // the nearest dry land. In open water it is rescued to the nearest
-            // airfield, so a sea bailout always has an outcome. A fatal impact
-            // has already respawned the body; it is still got out of the water.
-            if let Some(land) = character::safe_point(&self.world, fall_pos).or_else(|| character::safe_point(&self.world, self.character.home)) {
+            // With dry land within reach the body swims for it. Further out it
+            // is washed ashore at the nearest dry land, and in open water it
+            // is rescued to the nearest airfield, so a sea bailout always has
+            // an outcome. A fatal impact has already respawned the body; it
+            // is still got out of the water.
+            if self.character.swimming && character::safe_point(&self.world, fall_pos).is_some() {
+                self.character.health = self.character.health.max(1.0);
+            } else if let Some(land) = character::safe_point(&self.world, fall_pos).or_else(|| character::safe_point(&self.world, self.character.home)) {
+                self.character.swimming = false;
                 self.character.pos = land;
                 self.character.vel = DVec3::ZERO;
                 self.character.last_safe = land;
@@ -3078,6 +3133,7 @@ impl Game {
             }
             if s.died {
                 self.status = t!("ground.you_died_respawning").into();
+                self.wasted();
             } else if s.damage > 0.0 {
                 self.status = t!("ground.hard_landing", s.damage).into();
             } else {
@@ -3092,6 +3148,7 @@ impl Game {
         }
 
         if s.died {
+            self.wasted();
             self.finish_fall();
         }
     }
@@ -3155,7 +3212,7 @@ impl Game {
             plane,
             last_car,
             clock,
-            arms: Some(firefight::saved_arms(&self.arms.arsenal, self.crowd_wanted)),
+            arms: Some(firefight::saved_arms(&self.arms.arsenal, self.law.wanted.heat)),
         }
     }
 
@@ -3186,6 +3243,7 @@ impl Game {
         let p = DVec3::from_array(c.pos);
         let p = save::safe_position(&self.world, p).unwrap_or(p);
         let mut v = vehicle::Vehicle::spawn(c.model.min(cars::N_MODELS as u8 - 1), c.colour, p, c.yaw);
+        v.police = c.police;
         if c.speed.is_finite() {
             v.vel = v.forward() * c.speed;
         }
@@ -3266,8 +3324,8 @@ impl Game {
         if let Some(a) = s.arms.as_ref() {
             let w = arms::Weapon::parse(&a.current).unwrap_or_default();
             self.arms.arsenal = arms::Arsenal::restored(w, a.mag, a.reserve);
-            self.crowd_wanted = a.wanted.clamp(0.0, 5.0);
-            self.crowd_wanted_t = self.real;
+            self.law.force.clear();
+            self.law.wanted = wanted::Wanted::restored(a.wanted, self.focus_pos());
         }
         match s.mode {
             save::SaveMode::Foot => {
@@ -3688,6 +3746,8 @@ impl Game {
             self.status_until = self.real + 5.0;
         }
         self.character = character::Character::spawn(safe, self.heading);
+        self.law.force.clear();
+        self.law.pickups.reset();
         self.mode = if self.start_mode == StartMode::Car { Mode::Drive } else { Mode::Walk };
         self.vehicle = (self.mode == Mode::Drive).then(|| vehicle::Vehicle::spawn(0, [0.58, 0.06, 0.04], safe, self.heading));
         self.last_car = None;
@@ -4483,26 +4543,27 @@ impl Game {
     }
 
     fn foot_controls(&self) -> character::CharacterControls {
-        let c = self.unarmed_controls();
+        let c = self.free_controls();
         if self.shooter_mode() {
             return self.shooter_controls(c);
         }
         c
     }
 
-    fn unarmed_controls(&self) -> character::CharacterControls {
+    fn free_controls(&self) -> character::CharacterControls {
         let k = |id: &str| self.foot_key_down(id);
         // The pad's left stick walks: pushed forward (the flight axis reads
         // nose down) is forward, and right is right.
         let sprint = k("sprint") || self.pad_ground_sprint;
         let jump = k("jump") || self.pad_jump;
         if !padui::active() {
-            // As in GTA: W, A, S and D walk away from, left of, toward and
-            // right of the camera, and the body turns to face the way it goes;
-            // the mouse moves the camera round it.
-            let forward = (k("move_forward") as i32 - k("move_back") as i32) as f64;
-            let right = (k("move_right") as i32 - k("move_left") as i32) as f64;
-            return character::CharacterControls { forward, right, sprint, jump, heading: Some(self.cam_yaw), ..Default::default() };
+            // The keyboard steers the body, and the camera stays behind it
+            // (the camera code follows `character.yaw`): W walks on, A and D
+            // turn, S backs up at a walk without turning round.
+            let (fwd, back) = (k("move_forward"), k("move_back"));
+            let forward = if fwd { 1.0 } else if back { -0.4 } else { 0.0 };
+            let turn = (k("move_right") as i32 - k("move_left") as i32) as f64;
+            return character::CharacterControls { forward, right: 0.0, sprint: sprint && fwd, jump, heading: None, turn, hold_facing: back && !fwd };
         }
         let forward = (k("move_forward") as i32 - k("move_back") as i32) as f64 - self.pad.pitch;
         let right = (k("move_right") as i32 - k("move_left") as i32) as f64 + self.pad.roll;
@@ -4549,15 +4610,32 @@ impl Game {
                 let right = self.audio_right(self.cam_pos);
                 let (gain, pan) = audio::emitter_gain_pan(self.cam_pos, right, self.character.pos);
                 for surface in &s.footsteps {
-                    a.event(audio::Event::Footstep { surface: *surface, gain, pan });
+                    if self.character.swimming {
+                        a.event(audio::Event::Stroke { gain, pan });
+                    } else {
+                        a.event(audio::Event::Footstep { surface: *surface, gain, pan });
+                    }
                 }
             }
+        }
+        // In and out of the water.
+        if s.entered_water && s.water.is_none() {
+            if let Some(a) = &self.audio {
+                a.event(audio::Event::Splash(0.6));
+            }
+            self.status = t!("ground.swimming").into();
+            self.status_until = self.real + 3.0;
+        }
+        if s.left_water {
+            self.status = t!("ground.out_of_water").into();
+            self.status_until = self.real + 2.0;
         }
         // Traffic is solid: a car that runs into the body knocks it away, hurts
         // it, and brakes for a few seconds afterwards.
         let mut traffic = Vec::new();
         self.world.traffic_bodies_near(self.character.pos, 4.0, &mut traffic);
         self.wreck_bodies(self.character.pos, 4.0, &mut traffic);
+        self.police_bodies(self.character.pos, 4.0, &mut traffic);
         let hit = self.character.hit_traffic(&traffic);
         if let Some(hit) = hit {
             self.world.brake_traffic(&hit.body);
@@ -4582,6 +4660,7 @@ impl Game {
         if s.died {
             self.status = t!("ground.you_died_respawning").into();
             self.status_until = self.real + 5.0;
+            self.wasted();
         } else if s.damage > 0.0 && s.landed.is_some() {
             self.status = t!("ground.hard_landing", s.damage).into();
             self.status_until = self.real + 2.5;
@@ -4600,6 +4679,7 @@ impl Game {
         self.world.traffic_bodies_near(v.pos, 24.0, &mut traffic);
         let near = v.pos;
         self.wreck_bodies(near, 24.0, &mut traffic);
+        self.police_bodies(near, 24.0, &mut traffic);
         let Some(v) = self.vehicle.as_mut() else { return };
         let was_water = v.water;
         let s = v.step(dt, &c, &self.world, &wx, &traffic);
@@ -4607,7 +4687,11 @@ impl Game {
         // A hit on a traffic car shoves it with the impulse the player's physics
         // worked out, so the other car moves too.
         for hit in &s.traffic_hits {
-            self.world.hit_traffic(&hit.body, hit.speed, hit.shove, hit.velocity);
+            if hit.body.kind == world::TrafficKind::Police {
+                self.rammed_police(hit.body.index as u32, hit.speed, hit.velocity, hit.shove);
+            } else {
+                self.world.hit_traffic(&hit.body, hit.speed, hit.shove, hit.velocity);
+            }
         }
         let impact = s.impacts.iter().map(|i| i.speed).fold(0.0, f64::max);
         let skid = c.handbrake && speed.abs() > 4.0 && self.real - self.last_skid > 0.55;
@@ -4647,6 +4731,13 @@ impl Game {
             self.status = t!("ground.water_stall").into();
             self.status_until = self.real + 4.0;
         }
+        // A car in the water does not float for long: once it has nearly
+        // stopped, the driver climbs out and swims.
+        if self.vehicle.as_ref().is_some_and(|v| v.water && v.sunk > 1.2 && v.vel.length() < 2.5) {
+            self.exit_car();
+            self.status = t!("ground.water_stall").into();
+            self.status_until = self.real + 4.0;
+        }
     }
 
     /// The controls of an aircraft nobody is flying: the engine at idle and a
@@ -4674,6 +4765,19 @@ impl Game {
     /// friction or a wall stops it.
     fn step_unmanned_car(&mut self, dt: f64) {
         let Some(mut v) = self.last_car.take() else { return };
+        // A car left in the water fills, settles lower and goes down.
+        if v.water && v.vel.length() < 2.5 {
+            v.sunk += dt;
+            if v.sunk > 2.0 {
+                let up = v.pos.normalize();
+                v.pos -= up * (dt * 0.3);
+                v.vel = DVec3::ZERO;
+            }
+            if v.sunk < 10.0 {
+                self.last_car = Some(v);
+            }
+            return;
+        }
         if v.speed().abs() < 0.05 && v.grounded {
             self.last_car = Some(v);
             return;
@@ -5836,7 +5940,7 @@ impl Game {
     fn sync_mouse_capture(&mut self) {
         // The cockpit view takes the mouse, and so does a weapon in hand on foot.
         let want = self.window.has_focus()
-            && ((self.mode == Mode::Fly && self.cam_mode == 1) || self.shooter_mode() || self.mode == Mode::Walk || self.mode == Mode::Drive)
+            && ((self.mode == Mode::Fly && self.cam_mode == 1) || self.shooter_mode() || self.mode == Mode::Drive)
             && !self.crashed
             && !self.pause_open
             && !self.info_open
@@ -6163,9 +6267,14 @@ impl Game {
             KeyCode::KeyV if self.mode.ground() || self.mode == Mode::Fall => self.toggle_ground_view(),
             KeyCode::KeyV if !self.crashed => self.plane.set_flaps(-1),
             // In flight E is the right rudder: it only climbs out once the
-            // aircraft is on the ground. Bailing out in the air is F7, so a
-            // rudder kick never throws the pilot out.
-            KeyCode::KeyE if self.mode == Mode::Fly && !self.crashed && exit_aircraft_allowed(self.plane.on_ground, self.plane.vel.length()) => self.exit_aircraft(),
+            // aircraft has stopped on the ground. Bailing out in the air is F7
+            // or the gamepad's Y on its own, so a rudder kick never throws the
+            // pilot out.
+            KeyCode::KeyE if self.mode == Mode::Fly => {
+                if !self.crashed && exit_aircraft_allowed(self.plane.on_ground, self.plane.vel.length()) {
+                    self.exit_aircraft();
+                }
+            }
             KeyCode::KeyL if !self.crashed => self.plane.toggle_gear(),
             KeyCode::Slash if !self.crashed => self.plane.toggle_speedbrake(),
             KeyCode::Digit6 if !self.crashed && self.model.pieces.iter().any(|p| p.anim.uses(airframe::Input::Canopy)) => {
@@ -7054,8 +7163,12 @@ impl Game {
                     }
                 }
             }
+            let mut sirens = Vec::new();
+            if ground_live {
+                self.law_audio(&mut sirens, &mut traffic);
+            }
             let fall_wind = self.character.fall.is_some().then(|| self.character.vel.length() as f32).unwrap_or(0.0);
-            a.set_world(audio::WorldAudio { cam, right: self.audio_right(cam), car, traffic, live: if ground_live { 1.0 } else { 0.0 }, wind: fall_wind, crowd: if ground_live { self.world.crowd_level } else { 0.0 } });
+            a.set_world(audio::WorldAudio { cam, right: self.audio_right(cam), car, traffic, live: if ground_live { 1.0 } else { 0.0 }, wind: fall_wind, crowd: if ground_live { self.world.crowd_level } else { 0.0 }, sirens });
         }
     }
 
@@ -7168,6 +7281,10 @@ impl Game {
                 }
             } else if self.arms.script.is_some() {
                 if self.firefight_done() || self.real > 150.0 {
+                    self.quit = true;
+                }
+            } else if self.law.script.is_some() {
+                if self.police_done() || self.real > 300.0 {
                     self.quit = true;
                 }
             } else if self.hold > 0.0 && self.real > self.hold {
@@ -7626,6 +7743,15 @@ impl Game {
         // ground mode (a car set alight goes up while the player drives off).
         if !self.crashed && !in_menu && (self.mode.ground() || self.mode == Mode::Fall) {
             self.step_arms(dt);
+            self.step_law(dt);
+        } else if !in_menu && dt > 0.0 && self.law.wanted.active() {
+            // In the air nobody on the ground can follow: the stars cool.
+            let mut ev = Vec::new();
+            let at = self.focus_pos();
+            self.law.wanted.step(dt, false, at, &mut ev);
+            if ev.contains(&wanted::WantedEvent::Lost) {
+                self.law.force.clear();
+            }
         }
         femit.append(&mut self.arms.fx);
         if dt > 0.0 {
@@ -7992,9 +8118,9 @@ impl Game {
             // With a weapon in hand it is the other way round: the mouse turns
             // the view and the body follows it (firefight.rs).
             let shooter = self.shooter_mode();
-            // (As in GTA, on foot the camera stays where the mouse leaves it:
-            // the body turns to walk the way it points, see `unarmed_controls`.)
-            let _ = (shooter, look_x, look_y);
+            if !shooter && !padui::active() && look_x == 0.0 && look_y == 0.0 && !self.drag {
+                self.cam_yaw = follow_angle(self.cam_yaw, c.yaw, 6.0, dt).rem_euclid(std::f64::consts::TAU);
+            }
             let up = c.pos.normalize();
             let (east, north, _) = geo::enu(c.pos);
             let bearing = self.cam_yaw;
@@ -8014,11 +8140,14 @@ impl Game {
             } else if shooter {
                 // Over the right shoulder, looking where the crosshair is: the
                 // view's pitch is the aim's. Pulled in when a wall is in the way.
+                // With the fists and no fight on, the same mouse view from
+                // further back, the body nearer the middle as it runs about.
                 let pitch = self.cam_pitch.clamp(-1.2, 1.2);
                 let look = (ahead * pitch.cos() + up * pitch.sin()).normalize();
                 let right = up.cross(ahead).normalize_or_zero() * -1.0;
-                let target = eye + up * 0.1 + right * (0.62 + 0.06 * zoom as f64);
-                let back = 2.5 - 1.25 * zoom as f64;
+                let free = (1.0 - self.arms.raise as f64).clamp(0.0, 1.0) * if self.arms.arsenal.armed() { 0.0 } else { 1.0 };
+                let target = eye + up * (0.1 + 0.25 * free) + right * ((0.62 + 0.06 * zoom as f64) * (1.0 - 0.6 * free));
+                let back = 2.5 - 1.25 * zoom as f64 + 1.3 * free;
                 let mut chosen = None;
                 for k in [1.0, 0.8, 0.6, 0.42, 0.28, 0.15] {
                     let p = target - look * (back * k);
@@ -8038,16 +8167,13 @@ impl Game {
                 self.arms.aim_from = cam;
                 self.arms.aim_dir = dir;
             } else {
-                // Over the right shoulder on an orbit the mouse turns and
-                // tilts, far enough back to see the ground ahead; pulled in
-                // when a wall or the ground is in the way.
+                // Over the right shoulder, far enough back to see the ground
+                // ahead; pulled in when a wall or the ground is in the way.
                 let right = up.cross(ahead).normalize_or_zero();
                 let target = eye;
-                let pitch = (self.cam_pitch - 0.12).clamp(-1.1, 0.9);
-                let look = (ahead * pitch.cos() + up * pitch.sin()).normalize_or_zero();
                 let mut chosen = None;
                 for d in [4.2, 3.4, 2.6, 1.9, 1.2, 0.7] {
-                    let p = target - look * d + up * 0.35 + right * 0.45;
+                    let p = target - ahead * d + up * 0.55 + right * 0.45;
                     let (la, lo, alt) = geo::pos_to_lla(p);
                     if self.world.ground(la, lo).is_some_and(|g| alt < g.h + 0.5) {
                         continue;
@@ -8294,7 +8420,10 @@ impl Game {
         }
         crate::gputime::cpu("world.photo3d_stream");
         if dt > 0.0 {
-            self.world.update_traffic(dt as f32, focus_abs, self.traffic_presence(in_menu));
+            let (_, focus_lon, _) = geo::pos_to_lla(focus_abs);
+            let focus_hour = (self.utc + focus_lon.to_degrees() / 15.0).rem_euclid(24.0) as f32;
+            let sounds = self.world.update_traffic(dt as f32, focus_abs, self.traffic_presence(in_menu), cars::activity(focus_hour));
+            self.traffic_sounds(&sounds);
             // Crowds are a ground feature: stream them when the player is on
             // foot, driving or coming down under a canopy.
             if !in_menu && (self.mode.ground() || self.mode == Mode::Fall) && !self.crashed {
@@ -8726,7 +8855,7 @@ impl Game {
         if !in_menu {
             let local = (self.utc + clon.to_degrees() / 15.0).rem_euclid(24.0);
             let sun_up = geo::enu(cam).2.dot(self.sun_dir());
-            self.world.car_instances(cam, cars::activity(local as f32), sun_up, &mut insts, &mut air_lights);
+            self.world.car_instances(cam, sun_up, &mut insts, &mut air_lights);
             self.n_cars = insts.len();
             self.world.pedestrian_instances(cam, local as f32, &mut insts);
             // The player's car: the one being driven, or the one left behind.
@@ -8769,6 +8898,7 @@ impl Game {
                     car: c.car_bailout,
                     time: self.real,
                     aim: self.arms_pose(),
+                    swim: if c.swimming { 1.0 } else { 0.0 },
                 };
                 let rig = avatar::pose(&motion);
                 if avatar_drawn(self.mode, self.ground_first_person) {
@@ -8782,6 +8912,10 @@ impl Game {
             }
             // The weapon in hand (in first person too), rockets and wrecks.
             self.arms_instances(cam, body_rig.as_ref(), &mut insts);
+            // The police and the pickups.
+            if self.mode.ground() || self.mode == Mode::Fall {
+                self.law_instances(cam, &mut insts, &mut air_lights);
+            }
             self.destr.instances(cam, &mut insts, &mut fall);
             self.destr.skin_frame(cam);
             self.destr.upload_skins(&self.r);
@@ -9319,6 +9453,7 @@ impl Game {
     fn ground_hud(&mut self, ctx: &egui::Context) {
         use egui::{Align2, Color32, RichText};
         self.arms_hud(ctx);
+        self.law_hud(ctx);
         let (fill, value) = health_bar(self.character.health);
         // The switch keys, in the corner: which key takes the player to which
         // way of getting about, as bound in the context they are in now.
@@ -9383,14 +9518,6 @@ impl Game {
                             ui.label(RichText::new(*what).font(menu::caption()).color(Color32::WHITE));
                         });
                     }
-                }
-                if self.crowd_wanted > 0.1 {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(t!("ground.wanted")).font(menu::caption()).color(menu::DIM));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(format!("{:.1}", self.crowd_wanted)).font(menu::semibold(13.0)).color(menu::BAD));
-                        });
-                    });
                 }
             });
         });
@@ -9540,6 +9667,8 @@ impl Game {
                 let own_aircraft = self.plane_visible && self.plane.on_ground && (self.plane.pos - self.character.pos).length() < AIRCRAFT_REACH;
                 if in_reach {
                     Some(t!("ground.re_enter_car").into())
+                } else if self.police_car_in_reach().is_some() {
+                    Some(t!("ground.take_police_car").into())
                 } else if self.traffic_in_reach(TALK_RADIUS) {
                     Some(t!("ground.take_moving_car").into())
                 } else if self.world.nearest_parked_car(self.character.pos, TALK_RADIUS).is_some() {
@@ -10371,6 +10500,7 @@ impl Game {
             }
             self.minimap.trail.push(lat.to_degrees(), lon.to_degrees());
             self.minimap.tuned = minimap_tuned(&self.radios);
+            self.minimap.blips = if self.mode.ground() || self.mode == Mode::Fall { self.law_blips() } else { minimap::Blips::default() };
             let map_on = if self.mode.ground() {
                 ground_minimap_shown(self.mode, self.hud_on())
             } else {

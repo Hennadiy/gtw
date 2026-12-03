@@ -1,7 +1,7 @@
 # Ground weapons
 
-On foot the player carries two weapons: a rifle and a rocket launcher. They
-are always available. They do not depend on the arcade setting, and they are
+On foot the player always has a weapon: the fists, a rifle and a rocket
+launcher. They are always available. They do not depend on the arcade setting, and they are
 separate from the aircraft's missiles (`src/weapons.rs`), which stay behind
 arcade mode.
 
@@ -16,9 +16,9 @@ sound, drawing and the HUD.
 
 | Action | Keyboard | Mouse | Gamepad |
 | --- | --- | --- | --- |
-| Next weapon (unarmed → rifle → launcher) | `X` | wheel | `X` |
-| Fire | `E` | left button | `RT` |
-| Aim (hold) | `Q` | right button | `LT` |
+| Next weapon (fists → rifle → launcher) | `X` | wheel | `X` |
+| Fire (punch with the fists) | `E` | left button | `RT` |
+| Aim (hold; the guard with the fists) | `Q` | right button | `LT` |
 | Reload | `Z` | | `B` |
 
 These are the foot-context actions `fire`, `aim`, `weapon_next` and `reload`
@@ -26,23 +26,51 @@ These are the foot-context actions `fire`, `aim`, `weapon_next` and `reload`
 **Settings → Controls → On foot**. The mouse buttons, the wheel and the pad
 drive the same actions; there is no separate code path.
 
-With a weapon in hand, the game takes the mouse for the view, as it does in
-the cockpit. The body turns with the camera, `W`/`S` walk forward and back,
-`A`/`D` step sideways, and the look keys aim: up raises the view. The camera
-moves over the right shoulder and the crosshair marks the middle of the view.
-Holding aim brings the camera closer, narrows the view from 60° to 42°, slows
-the body to a walk and tightens the spread. Unarmed, the keyboard steers the
-body as before. In first person the weapon is held low on the right of the
-view and comes up under its middle to aim.
+On foot (swimming included) the game always takes the mouse for the view, as
+it does in the cockpit, and `W`/`A`/`S`/`D` move relative to it. The look keys
+turn it too: up raises the view.
+
+- **A firearm in hand:** the body turns with the camera, `A`/`D` step sideways,
+  the camera moves over the right shoulder and the crosshair marks the middle
+  of the view. Holding aim brings the camera closer, narrows the view from 60°
+  to 42°, slows the body to a walk and tightens the spread. In first person
+  the weapon is held low on the right of the view and comes up under its
+  middle to aim.
+- **The fists:** the camera sits further back and nearer the middle, and the
+  body turns to run wherever the keys send it, sprinting in any direction.
+  Holding aim raises the guard and brings the over-the-shoulder view in. A
+  punch, or aiming, turns the body to face where the view looks, so the
+  punch lands where the dot is.
 
 Shots go where the crosshair points. A ray from the camera finds the aim
 point, and the round or rocket then flies from the weapon's muzzle to it. A
 wall right beside the player therefore stops the shot, even if the camera
 can see past it.
 
+## The fists
+
+There is no unarmed state: the fists are the weapon in hand when nothing else
+is. Fire throws a jab, alternating hands, one every 0.42 s while it is held
+(`arms::PUNCH_INTERVAL`). The guard comes up while aiming and for a moment
+after each jab (`avatar::Held::Fists`, posed with the arms' two-bone IK; the
+chest turns behind the punching arm).
+
+A jab reaches 1.35 m from the chest towards where the view looks
+(`PUNCH_REACH`). It is traced along five short lines through the game's own
+weapon ray (`Game::trace_with`): straight ahead, a little to each side, lower
+down, and down at the ground for someone lying there. The nearest person,
+officer, car, wall or tree met is struck. A person takes 22 hit points
+(`PUNCH_DAMAGE`) through the crowd's `crowd_shoot` path, with its hit
+reaction, witness report and wanted level. An officer takes the same through
+`hurt_officer`, which is assault on the police. A car takes 0.5 of wear and
+other solid things just knock. The punch has its own sound: a whoosh, then a
+meaty thud on a body or a dull knock on anything else (`audio::Event::Punch`).
+Punches use no rounds, never reload and do not alarm the crowd as gunfire
+does. Swimming, the fists are lowered and cannot punch.
+
 ## The weapons
 
-Both weapons are generic and fictional, not models of a real product. The
+The firearms are generic and fictional, not models of a real product. The
 figures are game figures within the range of their real classes.
 
 | | Rifle | Rocket launcher |
@@ -78,9 +106,14 @@ nearby startle the crowd (`World::crowd_gunfire`).
 **Cars.** Shots stop on the same oriented boxes the player's body and car
 collide with (`World::traffic_bodies_near`), using each model's roof height.
 A car has 100 hit points against weapons, and a rifle round takes 7. Each hit
-throws sparks and sometimes glass, slows a moving car, and makes it brake. A
-car below 55 smokes from the bonnet. At 0 it catches fire: it leaves the
-traffic and becomes a burning `Wreck`. It goes up 3.5-6 s later, or sooner if
+throws sparks and sometimes glass, slows a moving car, and makes it brake. The
+first round into a moving car makes its driver get out and run
+(`World::traffic_driver_flees`): the car stops for good, a fleeing person
+leaves from the door away from the shooter, and the driver reports it
+(`Crime::ShootCar`, one star). A car below 55 smokes from the bonnet. At 0 it
+catches fire: its driver gets out first if still aboard, it leaves the
+traffic and becomes a burning `Wreck`, and that is always reported
+(`Crime::Arson`), whether or not anyone else is about. It goes up 3.5-6 s later, or sooner if
 it is shot again or caught in a blast. The player's own car, left standing,
 can be shot and destroyed the same way.
 
@@ -130,13 +163,16 @@ the world.
 
 ## HUD and save
 
-The weapon panel sits above the health panel. It shows the weapon, the rounds
-in the magazine and in reserve, a reload bar, and "Out of ammo". The
-crosshair opens with the spread.
+The weapon panel sits above the health panel whenever the player is on foot.
+It shows the weapon (the fists too), the rounds in the magazine and in
+reserve, a reload bar, and "Out of ammo". The crosshair opens with the
+spread; with the fists it is a small dot.
 
 The weapon in hand, each weapon's loaded and spare rounds, and the wanted
 level are player state. They are saved in the resume snapshot (schema version
-2, `save::SavedArms`). Version 1 saves still load, with a fresh arsenal. A
+2, `save::SavedArms`). The fists are saved under the name the bare hands always
+had, `unarmed`, so saves stay readable by older and newer builds alike.
+Version 1 saves still load, with a fresh arsenal. A
 weapon this build does not know, or a wanted level that is not a number, makes
 the save corrupt, so it is ignored. Rockets in flight and wrecks are not
 saved.
@@ -144,6 +180,12 @@ saved.
 ## Verification
 
 - `cargo test` covers the model and its integration with unit tests:
+  - `arms::the_fists_are_always_in_hand_and_jab_at_their_own_pace`: the fists
+    at the start, three jabs in a held second, no rounds or reloads, and the
+    save name;
+  - `avatar::the_fists_guard_and_jab_with_alternate_hands`: the guard comes up,
+    each jab drives its own fist out, the other stays;
+  - `world::a_car_under_fire_stops_for_good_and_its_driver_runs`;
   - `arms`: the ray against the ground, walls and car boxes, shots from
     inside a footprint or under a canopy, rate of fire and reloading,
     single-shot and empty behaviour, weapon switching, save clamping, spread,
@@ -185,7 +227,10 @@ saved.
   the destruction system's loose pieces, and shots then pass through them.
 - People who are hit play the crowd's rigid hit, down and dead poses, not a
   ragdoll.
-- Weapons cannot be used from a car or in flight. No ammunition pickups yet:
-  spare rounds only go down.
-- Police do not respond. The wanted level rises and decays as before, and is
-  now saved.
+- Weapons cannot be used from a car, in flight or while swimming.
+- Punches are a reach test along a few lines, not a contact between the
+  animated fist and the body; there is no blocking, grappling or kicking, and
+  people do not fight back with their fists. Spare rounds come from
+  the crates on the pavements and from officers' drops (see
+  [police.md](police.md)).
+- The police respond to the wanted level; see [police.md](police.md).

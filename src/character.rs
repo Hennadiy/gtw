@@ -44,6 +44,17 @@ pub const MAX_HEALTH: f32 = 100.0;
 pub const REGEN_DELAY: f64 = 5.0;
 /// Health regained per second once it does.
 pub const REGEN_RATE: f32 = 2.0;
+/// Swimming: how far the feet hang below the water's surface (the head and
+/// shoulders stay out), the swimming pace and the fast crawl (m/s), and how
+/// quickly the body gets up to pace in the water (m/s²). A leisurely
+/// breaststroke is about 1 m/s and a strong crawl about 2.
+pub const SWIM_DEPTH: f64 = 1.35;
+pub const SWIM: f64 = 1.3;
+pub const SWIM_FAST: f64 = 2.2;
+const SWIM_ACCEL: f64 = 3.0;
+/// The highest bank above the water a swimmer can haul out onto (m): a
+/// low quay, a riverbank or a beach, but not a harbour wall.
+pub const CLIMB_OUT: f64 = 1.5;
 /// How far the gait has turned from a walk into a run, 0..1. People switch
 /// fairly abruptly at about 2-2.5 m/s, so the blend is short.
 pub(crate) fn run_share(speed: f64) -> f64 {
@@ -257,6 +268,9 @@ pub struct Character {
     pub spawn_grace: f64,
     /// Deaths this session.
     pub respawns: u32,
+    /// In the water, swimming at its surface rather than standing on the
+    /// ground (`SWIM_DEPTH` below it).
+    pub swimming: bool,
 }
 
 /// What one step did, for the camera, the HUD, audio and the pose.
@@ -277,9 +291,13 @@ pub struct CharacterStep {
     pub chute_opened: bool,
     /// A car bailout touched down and began its roll.
     pub car_roll_started: bool,
-    /// Vertical speed at a splashdown (m/s). `Game` gets the body out of the
-    /// water: swimming is a separate feature.
+    /// Vertical speed at a splashdown out of a fall (m/s); the body then
+    /// swims.
     pub water: Option<f64>,
+    /// The body went into the water this step (walked in, fell in, or
+    /// splashed down), or hauled itself out onto dry land.
+    pub entered_water: bool,
+    pub left_water: bool,
 }
 
 /// A bump from traffic, for the HUD and (in a later phase) the sound queue.
@@ -312,6 +330,7 @@ impl Character {
             air: 0.0,
             spawn_grace: 2.0,
             respawns: 0,
+            swimming: false,
         }
     }
 
@@ -360,6 +379,7 @@ impl Character {
         self.wind = DVec3::ZERO;
         self.fall = None;
         self.car_bailout = None;
+        self.swimming = false;
         self.last_safe = p;
         self.grounded = false;
         self.health = MAX_HEALTH;
@@ -432,6 +452,18 @@ impl Character {
             self.fall_substep(h, c, world, out);
             return;
         }
+        if self.swimming {
+            self.swim_substep(h, c, world, out);
+            return;
+        }
+        // At (or below) the water's surface: in, and swimming.
+        if let Some(w) = world.surface_at(self.pos).filter(|s| s.water) {
+            if self.pos.length() - geo::R <= w.h + 0.05 && self.vel.dot(self.pos.normalize()) <= 0.5 {
+                self.start_swimming(w.h, out);
+                self.swim_substep(h, c, world, out);
+                return;
+            }
+        }
         self.since_hurt += h;
         self.spawn_grace = (self.spawn_grace - h).max(0.0);
         let car_bail = self.car_bailout;
@@ -503,8 +535,9 @@ impl Character {
                 (Some(a), Some(b)) if !b.blocked() => b.h - a,
                 _ => 0.0,
             };
-            if step_hit.is_none_or(|b| b.blocked()) || (self.grounded && rise > STEP_UP) {
-                // A wall, deep water, or a ledge too high to step over.
+            if step_hit.is_none_or(|b| b.blocked() && !b.water) || (self.grounded && rise > STEP_UP) {
+                // A wall or a ledge too high to step over. (Water is walked
+                // into: the body swims once it is in.)
                 p = self.pos;
                 self.vel -= up * self.vel.dot(up);
             }
@@ -537,6 +570,26 @@ impl Character {
                         out.damage += dmg;
                     }
                 } else {
+                    self.vel += up * (-GRAVITY * h);
+                    self.pos += up * (self.vel.dot(up) * h);
+                }
+            }
+            Some(s) if s.water => {
+                // Off the bank and over the water: drop in (a deep fall into
+                // water still hurts, as a splashdown does).
+                let feet = self.pos.length() - geo::R;
+                if feet <= s.h + 0.05 {
+                    let impact = (-self.vel.dot(up)).max(0.0);
+                    let dmg = if self.spawn_grace > 0.0 { 0.0 } else { bailout::water_damage(impact) };
+                    if dmg > 0.0 {
+                        if self.hurt(dmg) {
+                            out.died = true;
+                        }
+                        out.damage += dmg;
+                    }
+                    self.start_swimming(s.h, out);
+                } else {
+                    self.grounded = false;
                     self.vel += up * (-GRAVITY * h);
                     self.pos += up * (self.vel.dot(up) * h);
                 }
@@ -617,6 +670,132 @@ impl Character {
         }
     }
 
+    /// Into the water at a surface `water_h` metres up: the feet hang
+    /// `SWIM_DEPTH` below it and the body keeps only its horizontal drift.
+    fn start_swimming(&mut self, water_h: f64, out: &mut CharacterStep) {
+        let up = self.pos.normalize();
+        self.swimming = true;
+        self.grounded = false;
+        self.fall = None;
+        self.car_bailout = None;
+        self.pos = up * (geo::R + water_h - SWIM_DEPTH);
+        let vh = self.vel - up * self.vel.dot(up);
+        self.vel = vh.clamp_length_max(SWIM_FAST);
+        out.entered_water = true;
+    }
+
+    /// One step in the water: swim along its surface at a swimmer's pace,
+    /// turned by the controls as on land, and haul out onto any bank low
+    /// enough (`CLIMB_OUT`). A harbour wall stops the swimmer as a building
+    /// stops a walker. Missing terrain holds the body where it is.
+    fn swim_substep<W: WorldQuery>(&mut self, h: f64, c: &CharacterControls, world: &W, out: &mut CharacterStep) {
+        self.since_hurt += h;
+        self.spawn_grace = (self.spawn_grace - h).max(0.0);
+        let up = self.pos.normalize();
+        let (east, north, _) = geo::enu(self.pos);
+        let here = world.surface_at(self.pos);
+        let water_h = match here {
+            Some(s) if s.water => s.h,
+            // Dry ground under the body (the water's edge moved, or a
+            // shallow strip): stand up on it.
+            Some(s) if !s.blocked() => {
+                self.leave_water(up * (geo::R + s.h), out);
+                return;
+            }
+            // Nothing to go on: hold.
+            _ => {
+                self.vel = DVec3::ZERO;
+                return;
+            }
+        };
+
+        if c.turn.is_finite() && c.turn != 0.0 {
+            self.yaw = (self.yaw + c.turn.clamp(-1.0, 1.0) * TURN_RATE * h).rem_euclid(std::f64::consts::TAU);
+        }
+        let wish_len = c.forward.hypot(c.right).clamp(0.0, 1.0);
+        let heading = c.heading.unwrap_or(self.yaw);
+        let (sin_h, cos_h) = heading.sin_cos();
+        let wish_dir = if wish_len > 1e-6 { (east * (sin_h * c.forward + cos_h * c.right) + north * (cos_h * c.forward - sin_h * c.right)).normalize() } else { DVec3::ZERO };
+        let pace = if c.sprint { SWIM_FAST } else { SWIM } * wish_len.max(if wish_len > 0.01 { 0.5 } else { 0.0 });
+        let vh = self.vel - up * self.vel.dot(up);
+        let vh = vh + (wish_dir * pace - vh).clamp_length_max(SWIM_ACCEL * h);
+        self.vel = vh;
+
+        let p = (self.pos + vh * h).normalize() * self.pos.length();
+        let mut moved = false;
+        match world.surface_at(p) {
+            Some(s) if s.water => {
+                self.pos = p.normalize() * (geo::R + s.h - SWIM_DEPTH);
+                moved = true;
+            }
+            Some(s) if !s.blocked() => {
+                // The bank: hauled out if it is low enough, else a wall.
+                if s.h - water_h <= CLIMB_OUT {
+                    self.leave_water(p.normalize() * (geo::R + s.h), out);
+                    return;
+                }
+                self.vel = DVec3::ZERO;
+            }
+            _ => self.vel = DVec3::ZERO,
+        }
+        if !moved {
+            self.pos = up * (geo::R + water_h - SWIM_DEPTH);
+        }
+
+        // Buildings standing in the water (piers, boathouses) push the
+        // swimmer out, at the height of the head and shoulders.
+        let up = self.pos.normalize();
+        let centre = self.pos + up * (SWIM_DEPTH + 0.1);
+        if let Some(push) = world.building_push_sphere(centre, RADIUS) {
+            self.pos += push - up * push.dot(up);
+        }
+        if !self.pos.is_finite() {
+            self.pos = self.last_safe;
+            self.vel = DVec3::ZERO;
+            self.swimming = false;
+            return;
+        }
+
+        // Face the way the body swims, as on land.
+        let speed = vh.length();
+        if speed > 0.2 && !c.hold_facing {
+            let target = vh.dot(east).atan2(vh.dot(north));
+            let diff = (target - self.yaw + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+            self.yaw = (self.yaw + diff * (6.0 * h).min(1.0)).rem_euclid(std::f64::consts::TAU);
+        }
+        // A stroke each half-cycle, timed like footsteps (and heard as water).
+        if speed > 0.05 {
+            let before = (self.gait / std::f64::consts::PI).floor() as i64;
+            self.gait += std::f64::consts::PI * speed * h / 1.1;
+            let after = (self.gait / std::f64::consts::PI).floor() as i64;
+            for _ in before..after {
+                out.footsteps.push(Surface::Water);
+            }
+        }
+        self.air += (0.0 - self.air) * (h * 9.0).min(1.0);
+
+        if self.health > 0.0 && self.health < MAX_HEALTH && self.since_hurt > REGEN_DELAY {
+            self.health = (self.health + REGEN_RATE * h as f32).min(MAX_HEALTH);
+        }
+        if self.health <= 0.0 {
+            let center = self.last_safe;
+            self.respawn_near(world, center);
+            out.died = true;
+            out.damage = 0.0;
+        }
+    }
+
+    /// Out of the water onto the ground at `ground` (planet frame).
+    fn leave_water(&mut self, ground: DVec3, out: &mut CharacterStep) {
+        self.swimming = false;
+        self.pos = ground;
+        let up = ground.normalize();
+        self.vel = (self.vel - up * self.vel.dot(up)) * 0.3;
+        self.grounded = true;
+        self.last_safe = ground;
+        out.left_water = true;
+    }
+
     /// Advance the car bailout: the hop, the ground roll and standing up.
     /// Returns true on the step the body first touches down and rolls.
     fn step_car_bailout(&mut self, h: f64) -> bool {
@@ -673,12 +852,15 @@ impl Character {
         }
 
         if let Some(impact) = event.water {
-            // There is no swimming yet: the game gets the body out of the
-            // water. The impact itself can still hurt.
+            // Into the water: the body swims from here. The impact itself
+            // can still hurt.
             self.fall = None;
             self.grounded = false;
             self.wind = DVec3::ZERO;
             out.water = Some(impact);
+            if let Some(w) = world.surface_at(self.pos).filter(|s| s.water) {
+                self.start_swimming(w.h, out);
+            }
             let dmg = bailout::water_damage(impact);
             if dmg > 0.0 {
                 if self.hurt(dmg) {
@@ -777,8 +959,10 @@ fn ground_normal<W: WorldQuery>(world: &W, p: DVec3, up: DVec3) -> DVec3 {
     let (east, north, _) = geo::enu(p);
     let Some(h0) = world.surface_at(p).map(|h| h.h) else { return up };
     let d = 1.0;
-    let hx = world.surface_at(p + east * d).map(|h| h.h).unwrap_or(h0);
-    let hz = world.surface_at(p + north * d).map(|h| h.h).unwrap_or(h0);
+    // (the water's surface beyond a bank or a quay is an edge to step off,
+    // not a slope down to it)
+    let hx = world.surface_at(p + east * d).filter(|h| !h.water).map(|h| h.h).unwrap_or(h0);
+    let hz = world.surface_at(p + north * d).filter(|h| !h.water).map(|h| h.h).unwrap_or(h0);
     (up - east * ((hx - h0) / d) - north * ((hz - h0) / d)).normalize_or(up)
 }
 
@@ -974,10 +1158,12 @@ mod tests {
             run(&mut c, &w, CharacterControls { forward: 1.0, ..Default::default() }, 2.0);
             assert!((c.speed() - RUN * factor).abs() < 0.08, "{kind:?}: speed {} want {}", c.speed(), RUN * factor);
         }
+        // Deep water is swum, not walked: a swimmer's pace, not a run.
         let w = SurfaceWorld(Surface::Water);
         let mut c = at_origin();
-        run(&mut c, &w, CharacterControls { forward: 1.0, ..Default::default() }, 1.0);
-        assert!(c.speed() < 0.01, "deep water blocks walking");
+        run(&mut c, &w, CharacterControls { forward: 1.0, ..Default::default() }, 2.0);
+        assert!(c.swimming, "in deep water the body swims");
+        assert!((c.speed() - SWIM).abs() < 0.05, "swimming pace: {}", c.speed());
     }
 
     #[test]
@@ -1325,8 +1511,102 @@ mod tests {
             }
         }
         assert!(water.is_some(), "splashdown reported");
-        assert!(c.fall.is_none(), "the game takes the body out of the water");
+        assert!(c.fall.is_none(), "out of the harness");
+        assert!(c.swimming, "and swimming");
+        assert!((height(&c) + SWIM_DEPTH).abs() < 1e-6, "at the surface, head out: {:.2}", height(&c));
         assert!(c.health > 0.0);
+    }
+
+    /// Dry land at `bank` metres to the west of `edge` m east of the
+    /// origin, and water (its surface at 0) to the east of it.
+    struct ShoreWorld {
+        edge: f64,
+        bank: f64,
+    }
+    impl WorldQuery for ShoreWorld {
+        fn surface_at(&self, p: DVec3) -> Option<SurfaceHit> {
+            let (east, _, _) = geo::enu(origin());
+            if (p - origin()).dot(east) < self.edge {
+                Some(SurfaceHit { h: self.bank, kind: Surface::Grass, water: false, road: false, sidewalk: false, bridge: false })
+            } else {
+                Some(SurfaceHit { h: 0.0, kind: Surface::Water, water: true, road: false, sidewalk: false, bridge: false })
+            }
+        }
+        fn building_push_sphere(&self, _p: DVec3, _r: f64) -> Option<DVec3> {
+            None
+        }
+        fn building_push_box(&self, _p: DVec3, _h: [f64; 2], _y: f64) -> Option<DVec3> {
+            None
+        }
+        fn tree_push_sphere(&self, _p: DVec3, _r: f64) -> Option<DVec3> {
+            None
+        }
+        fn tree_push_box(&self, _p: DVec3, _h: [f64; 2], _y: f64) -> Option<DVec3> {
+            None
+        }
+    }
+
+    fn east_of_origin(c: &Character) -> f64 {
+        let (east, _, _) = geo::enu(origin());
+        (c.pos - origin()).dot(east)
+    }
+
+    #[test]
+    fn walk_into_the_water_swim_and_haul_out_on_the_bank() {
+        // A low bank (0.3 m above the water) 3 m ahead, facing east.
+        let w = ShoreWorld { edge: 3.0, bank: 0.3 };
+        let mut c = at_origin();
+        c.pos = c.pos.normalize() * (geo::R + 0.3);
+        let east = CharacterControls { forward: 1.0, ..Default::default() };
+        let mut entered = false;
+        for _ in 0..(4.0 * 60.0) as usize {
+            entered |= c.step(1.0 / 60.0, &east, &w, &SurfaceWeather::default()).entered_water;
+        }
+        assert!(entered && c.swimming, "walked off the bank into the water");
+        assert!(east_of_origin(&c) > 4.0, "and swims on: {:.1} m", east_of_origin(&c));
+        assert!((height(&c) + SWIM_DEPTH).abs() < 1e-6, "feet hang below the surface");
+        assert!(c.health >= MAX_HEALTH - 0.01, "a step into the water does not hurt");
+        // Turn round and swim back: out onto the bank.
+        let west = CharacterControls { forward: 1.0, heading: Some(-std::f64::consts::FRAC_PI_2), ..Default::default() };
+        let mut out = false;
+        for _ in 0..(20.0 * 60.0) as usize {
+            out |= c.step(1.0 / 60.0, &west, &w, &SurfaceWeather::default()).left_water;
+            if out {
+                break;
+            }
+        }
+        assert!(out && !c.swimming, "hauled out onto the bank");
+        assert!((height(&c) - 0.3).abs() < 1e-6 && c.grounded, "standing on the bank: {:.2}", height(&c));
+    }
+
+    #[test]
+    fn a_harbour_wall_is_too_high_to_climb_out() {
+        let w = ShoreWorld { edge: -2.0, bank: CLIMB_OUT + 1.0 };
+        let mut c = at_origin();
+        c.pos = c.pos.normalize() * (geo::R - SWIM_DEPTH);
+        c.swimming = true;
+        let west = CharacterControls { forward: 1.0, heading: Some(-std::f64::consts::FRAC_PI_2), ..Default::default() };
+        run(&mut c, &w, west, 5.0);
+        assert!(c.swimming, "still in the water");
+        assert!(east_of_origin(&c) > -2.0, "stopped at the wall: {:.2}", east_of_origin(&c));
+        // Along the wall the swimmer can still go.
+        let north = CharacterControls { forward: 1.0, heading: Some(0.0), ..Default::default() };
+        let before = c.pos;
+        run(&mut c, &w, north, 3.0);
+        assert!((c.pos - before).length() > 2.5, "swims along the wall");
+    }
+
+    #[test]
+    fn a_fall_off_a_quay_ends_in_the_water() {
+        // A 4 m quay: walk off it, drop and swim.
+        let w = ShoreWorld { edge: 1.0, bank: 4.0 };
+        let mut c = at_origin();
+        c.pos = c.pos.normalize() * (geo::R + 4.0);
+        c.spawn_grace = 0.0;
+        run(&mut c, &w, CharacterControls { forward: 1.0, ..Default::default() }, 3.0);
+        assert!(c.swimming, "fell in and swims");
+        assert!(c.health > 0.0, "a 4 m drop into water is survived");
+        assert!((height(&c) + SWIM_DEPTH).abs() < 1e-6);
     }
 
     #[test]

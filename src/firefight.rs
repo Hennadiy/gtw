@@ -23,9 +23,11 @@
 //!
 //! Input: the bound foot actions `fire`, `aim`, `weapon_next` and `reload`.
 //! The left and right mouse buttons and the wheel, and the pad's RT, LT, X
-//! and B, drive the same actions. With a weapon in hand the mouse is taken
-//! for the view (as in the cockpit), the body turns with the camera and
-//! A/D step sideways; unarmed, the keyboard steers the body as before.
+//! and B, drive the same actions. The player always holds a weapon (with
+//! nothing else, the fists), so on foot the mouse is always taken for the
+//! view, as in the cockpit, and the keys move relative to it. With a
+//! firearm, while aiming, or just after a punch, the body faces where the
+//! view looks and A/D step sideways; otherwise it turns to where it runs.
 //!
 //! Not simulated: bullet penetration and ricochets, bullet drop, damage to
 //! trees from bullets, persistent bullet holes and scorch decals on walls,
@@ -54,6 +56,10 @@ pub(crate) enum Target {
     OwnCar,
     Ped(PedRef),
     Tree,
+    /// A police officer on foot (`police::Officer::id`).
+    Cop(u32),
+    /// A police car (`police::Unit::id`).
+    CopCar(u32),
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -89,6 +95,8 @@ pub(crate) struct Arms {
     /// The pad's triggers on foot.
     pub pad_fire: bool,
     pub pad_aim: bool,
+    /// The last jab was thrown with the left hand (they alternate).
+    pub punch_left: bool,
     /// Seconds to the next look round for damaged cars to smoke.
     smoke_t: f64,
     /// Rounds fired, hits and rockets, for the scripted check.
@@ -113,6 +121,8 @@ pub(crate) struct Stats {
     pub blasts: u32,
     pub ped_hits: u32,
     pub buildings: u32,
+    pub punches: u32,
+    pub punch_hits: u32,
 }
 
 impl Arms {
@@ -132,6 +142,7 @@ impl Arms {
             mouse_aim: false,
             pad_fire: false,
             pad_aim: false,
+            punch_left: true,
             smoke_t: 0.0,
             stats: Stats::default(),
             script: script.then_some((0, 0.0)),
@@ -144,7 +155,7 @@ impl Arms {
 
 /// The body's frame (x left, y up, z forward, feet at the origin) to the
 /// planet frame, as `avatar::instances` places the figure.
-fn body_to_planet(root: DVec3, yaw: f64, p: Vec3) -> DVec3 {
+pub(crate) fn body_to_planet(root: DVec3, yaw: f64, p: Vec3) -> DVec3 {
     let up = root.normalize();
     let (east, north, _) = geo::enu(root);
     let fwd = east * yaw.sin() + north * yaw.cos();
@@ -158,10 +169,31 @@ fn rows(m: Mat4) -> [[f32; 4]; 3] {
 }
 
 impl Game {
-    /// A weapon is in hand and the body can use it: on foot, not rolling out
-    /// of a car or hanging under a canopy.
+    /// On foot and in control of the body (swimming included): not rolling
+    /// out of a car or hanging under a canopy. The mouse turns the view and
+    /// the keys move relative to it.
     pub(crate) fn shooter_mode(&self) -> bool {
-        self.mode == Mode::Walk && self.arms.arsenal.armed() && self.character.car_bailout.is_none() && self.character.fall.is_none()
+        self.mode == Mode::Walk && self.character.car_bailout.is_none() && self.character.fall.is_none()
+    }
+
+    /// The weapon in hand can be used (there is always one: the fists): on
+    /// foot, and not swimming.
+    pub(crate) fn can_fight(&self) -> bool {
+        self.shooter_mode() && !self.character.swimming
+    }
+
+    /// The body faces where the view looks and the camera sits over the
+    /// shoulder: a firearm in hand, aim held, or a punch just thrown. With
+    /// the fists otherwise, the body turns to where it runs.
+    pub(crate) fn facing_view(&self) -> bool {
+        self.can_fight() && (self.arms.arsenal.armed() || self.arms.aiming || self.arms.arsenal.since_shot < 0.6)
+    }
+
+    /// Where a punch goes for one jab: (0..1 reach, which hand) for the pose.
+    fn jab(&self) -> f32 {
+        let t = self.arms.arsenal.since_shot;
+        let reach = if t < 0.08 { t / 0.08 } else if t < 0.3 { 1.0 - (t - 0.08) / 0.22 } else { 0.0 };
+        reach as f32 * if self.arms.punch_left { -1.0 } else { 1.0 }
     }
 
     fn arms_trigger(&self) -> bool {
@@ -174,19 +206,26 @@ impl Game {
 
     /// What the avatar's arms are doing with the weapon, for its pose.
     pub(crate) fn arms_pose(&self) -> Option<avatar::Aim> {
-        if !self.shooter_mode() {
+        if !self.can_fight() {
             return None;
         }
+        let up = self.character.pos.normalize();
+        let pitch = if self.arms.aim_dir != DVec3::ZERO { self.arms.aim_dir.dot(up).clamp(-1.0, 1.0).asin() } else { 0.0 };
         let weapon = match self.arms.arsenal.current {
             Weapon::Rifle => avatar::Held::Rifle,
             Weapon::Bazooka => avatar::Held::Launcher,
-            Weapon::Unarmed => return None,
+            Weapon::Fists => {
+                // The guard comes up to fight; walking about, the arms swing.
+                let punch = self.jab();
+                if self.arms.raise < 0.01 && punch == 0.0 {
+                    return None;
+                }
+                return Some(avatar::Aim { weapon: avatar::Held::Fists, pitch: pitch as f32, raise: self.arms.raise, punch });
+            }
         };
-        let up = self.character.pos.normalize();
-        let pitch = if self.arms.aim_dir != DVec3::ZERO { self.arms.aim_dir.dot(up).clamp(-1.0, 1.0).asin() } else { 0.0 };
         // (lowered while reloading)
         let raise = if self.arms.arsenal.reloading() { self.arms.raise.min(0.3) } else { self.arms.raise };
-        Some(avatar::Aim { weapon, pitch: pitch as f32, raise })
+        Some(avatar::Aim { weapon, pitch: pitch as f32, raise, punch: 0.0 })
     }
 
     /// Take the next (or previous) weapon in hand.
@@ -196,16 +235,18 @@ impl Game {
         }
         let w = self.arms.arsenal.cycle(forward);
         let name = weapon_name(w);
-        self.status = if w == Weapon::Unarmed {
-            name.to_string()
-        } else {
-            let key = |id: &str| bind::action_in(bind::Context::Foot, id).and_then(|a| self.binds.key_of(bind::Context::Foot, a)).map(bind::key_name).unwrap_or_default();
+        let key = |id: &str| bind::action_in(bind::Context::Foot, id).and_then(|a| self.binds.key_of(bind::Context::Foot, a)).map(bind::key_name).unwrap_or_default();
+        let pad = |id: &str| padmap::FOOT_LAYOUT.iter().find(|(i, _)| *i == id).map(|(_, c)| c.spec()).unwrap_or_default();
+        self.status = if w == Weapon::Fists {
             if padui::active() {
-                let pad = |id: &str| padmap::FOOT_LAYOUT.iter().find(|(i, _)| *i == id).map(|(_, c)| c.spec()).unwrap_or_default();
-                t!("arms.switch_hint", name, pad("fire"), pad("aim"), pad("reload")).to_string()
+                t!("arms.fists_hint", name, pad("fire"), pad("aim")).to_string()
             } else {
-                t!("arms.switch_hint", name, format!("LMB/{}", key("fire")), format!("RMB/{}", key("aim")), key("reload")).to_string()
+                t!("arms.fists_hint", name, format!("LMB/{}", key("fire")), format!("RMB/{}", key("aim"))).to_string()
             }
+        } else if padui::active() {
+            t!("arms.switch_hint", name, pad("fire"), pad("aim"), pad("reload")).to_string()
+        } else {
+            t!("arms.switch_hint", name, format!("LMB/{}", key("fire")), format!("RMB/{}", key("aim")), key("reload")).to_string()
         };
         self.status_until = self.real + 3.0;
         if let Some(a) = &self.audio {
@@ -223,20 +264,24 @@ impl Game {
         }
     }
 
-    /// The keyboard and pad on foot with a weapon in hand: move relative to
-    /// the view (A/D step sideways), and keep facing where the camera looks.
+    /// The keyboard and pad on foot: move relative to the view. Facing the
+    /// view (a firearm, aiming, a punch), A/D step sideways and the body
+    /// keeps facing where the camera looks; otherwise it turns to run
+    /// wherever the keys send it.
     pub(crate) fn shooter_controls(&self, mut c: crate::character::CharacterControls) -> crate::character::CharacterControls {
+        let strafe = self.facing_view();
         if !padui::active() {
             let k = |id: &str| self.foot_key_down(id);
             let forward = (k("move_forward") as i32 - k("move_back") as i32) as f64;
             let right = (k("move_right") as i32 - k("move_left") as i32) as f64;
+            let sprint = k("sprint") || self.pad_ground_sprint;
             c.forward = forward;
             c.right = right;
             c.turn = 0.0;
-            c.sprint = c.sprint && forward > 0.0 && !self.arms.aiming;
+            c.sprint = sprint && (forward > 0.0 || (!strafe && right != 0.0)) && !self.arms.aiming;
         }
         c.heading = Some(self.cam_yaw);
-        c.hold_facing = true;
+        c.hold_facing = strafe;
         // Aiming slows the body to a walk.
         if self.arms.aiming {
             c.forward *= 0.45;
@@ -252,13 +297,14 @@ impl Game {
             return;
         }
         self.step_firefight_script();
-        let shooter = self.shooter_mode();
+        let shooter = self.can_fight();
         self.arms.aiming = shooter && self.arms_aim_held();
         let want = if self.arms.aiming || self.arms.arsenal.since_shot < 0.9 { 1.0 } else { 0.0 };
         self.arms.raise += (want - self.arms.raise) * (dt as f32 * 8.0).min(1.0);
-        if shooter {
-            // The body turns with the view.
-            self.character.yaw = crate::follow_angle(self.character.yaw, self.cam_yaw, 16.0, dt).rem_euclid(std::f64::consts::TAU);
+        if self.facing_view() {
+            // The body turns with the view (quickly into a punch).
+            let rate = if self.arms.arsenal.armed() { 16.0 } else { 22.0 };
+            self.character.yaw = crate::follow_angle(self.character.yaw, self.cam_yaw, rate, dt).rem_euclid(std::f64::consts::TAU);
         }
         let trigger = shooter && self.arms_trigger();
         let mut ev = Vec::new();
@@ -312,8 +358,76 @@ impl Game {
         (body_to_planet(c.pos, c.yaw, Vec3::new(-0.18, 1.45, 0.6)), c.forward())
     }
 
-    /// One round or rocket leaves the weapon.
+    /// A jab with the fists: the first person, officer, car or wall within
+    /// reach in front of the chest, where the view looks. People and
+    /// officers go through the same damage, witness and wanted paths as a
+    /// shot; cars take a dent's worth of wear.
+    fn punch(&mut self) {
+        let c = &self.character;
+        let up = c.pos.normalize();
+        let look = if self.arms.aim_dir != DVec3::ZERO { self.arms.aim_dir } else { c.forward() };
+        let flat = (look - up * look.dot(up)).normalize_or(c.forward());
+        let side = flat.cross(up).normalize_or_zero();
+        self.arms.punch_left = !self.arms.punch_left;
+        // A few lines from the shoulders, so a jab lands on someone a little
+        // off the middle, lower down (a shorter person) or lying in reach.
+        let chest = c.pos + up * 1.3;
+        let reach = arms::PUNCH_REACH;
+        // The nearest thing met; anything at all beats the ground a low line meets.
+        let best = [(0.0, 0.0), (0.22, 0.0), (-0.22, 0.0), (0.0, -0.35), (0.0, -0.9)]
+            .into_iter()
+            .map(|(s, d)| {
+                let dir = (flat + side * s + up * d).normalize();
+                self.trace_with(chest, dir, reach / dir.dot(flat).max(0.5), false, true)
+            })
+            .filter(|h| !matches!(h.what, Target::Nothing))
+            .min_by(|a, b| (matches!(a.what, Target::Ground), a.t).partial_cmp(&(matches!(b.what, Target::Ground), b.t)).unwrap_or(std::cmp::Ordering::Equal));
+        let right = self.audio_right(self.cam_pos);
+        let (gain, pan) = audio::emitter_gain_pan(self.cam_pos, right, chest);
+        let (mut hit, mut flesh) = (false, false);
+        if let Some(h) = best {
+            match h.what {
+                Target::Ped(who) => {
+                    if self.world.crowd_shoot(who, arms::PUNCH_DAMAGE, chest).is_some() {
+                        self.arms.stats.ped_hits += 1;
+                    }
+                    (hit, flesh) = (true, true);
+                }
+                Target::Cop(id) => {
+                    if let Some(killed) = self.law.force.hurt_officer(id, arms::PUNCH_DAMAGE, chest) {
+                        self.officer_hurt(id, killed, chest);
+                    }
+                    (hit, flesh) = (true, true);
+                }
+                Target::Car(body) => {
+                    self.world.damage_traffic(&body, arms::PUNCH_CAR, flat * 0.05);
+                    hit = true;
+                }
+                Target::CopCar(_) | Target::OwnCar | Target::Wreck(_) | Target::Building(..) | Target::Tree => hit = true,
+                Target::Ground | Target::Nothing => {}
+            }
+            if hit {
+                let r = &mut self.rng;
+                for _ in 0..3 {
+                    self.arms.fx.push((h.pos, render::Particle { vel: ((h.normal.as_vec3() + r.dir() * 0.7) * r.range(0.5, 1.5)).into(), life: r.range(0.2, 0.45), size0: 0.03, size1: 0.12, kind: crash::DUST, drag: 3.0, seed: r.f(), alpha: 0.25, ..Default::default() }));
+                }
+            }
+        }
+        if let Some(a) = &self.audio {
+            a.event(audio::Event::Punch { hit, flesh, gain: gain.max(0.5), pan });
+        }
+        self.arms.stats.punches += 1;
+        if flesh {
+            self.arms.stats.punch_hits += 1;
+        }
+    }
+
+    /// One round or rocket leaves the weapon (or a jab, with the fists).
     fn fire(&mut self, w: Weapon) {
+        if w == Weapon::Fists {
+            self.punch();
+            return;
+        }
         let Some(spec) = w.spec() else { return };
         let (muzzle, barrel) = self.muzzle(w);
         // The crosshair's ray, from beyond the player's own body, finds what
@@ -334,6 +448,7 @@ impl Game {
         }
         self.arms.stats.rounds += 1;
         self.world.crowd_gunfire(muzzle);
+        self.law_gunfire(muzzle);
         let right = self.audio_right(self.cam_pos);
         let (gain, pan) = audio::emitter_gain_pan(self.cam_pos, right, muzzle);
         let near = (1.0 - (self.cam_pos - muzzle).length() as f32 / 60.0).clamp(0.0, 1.0);
@@ -374,7 +489,7 @@ impl Game {
                     self.arms.fx.push((back, render::Particle { vel: (d * r.range(6.0, 18.0)).into(), life: r.range(1.2, 2.6), size0: r.range(0.12, 0.25), size1: r.range(0.8, 1.6), temp: r.range(0.0, 0.6), kind: crash::GAS, drag: r.range(1.8, 2.8), buoy: 0.5, seed: r.f(), alpha: r.range(0.25, 0.45), ..Default::default() }));
                 }
             }
-            Weapon::Unarmed => {}
+            Weapon::Fists => {}
         }
         // The kick.
         let k = if self.arms.aiming { 0.6 } else { 1.0 };
@@ -384,7 +499,7 @@ impl Game {
 
     /// The car boxes a shot can meet: traffic and parked cars round the
     /// segment, the wrecks, and the player's own car.
-    fn shot_targets(&self, from: DVec3, dir: DVec3, max: f64) -> (Vec<CarBox>, Vec<Target>) {
+    fn shot_targets(&self, from: DVec3, dir: DVec3, max: f64, police: bool) -> (Vec<CarBox>, Vec<Target>) {
         let mut bodies = Vec::new();
         let mid = from + dir * (max * 0.5);
         self.world.traffic_bodies_near(mid, max * 0.5 + 8.0, &mut bodies);
@@ -413,6 +528,12 @@ impl Game {
                 what.push(Target::OwnCar);
             }
         }
+        if police {
+            for u in self.law.force.units.iter().filter(|u| seg(u.car.pos, u.car.half()[1] + 3.0)) {
+                boxes.push(CarBox { pos: u.car.pos, yaw: u.car.yaw, half: u.car.half(), height: crate::cars::height(u.car.model) as f64 });
+                what.push(Target::CopCar(u.id));
+            }
+        }
         (boxes, what)
     }
 
@@ -420,8 +541,15 @@ impl Game {
     /// a person, a car, a wreck, a wall, the ground. `trees`: also stop on a
     /// tree trunk at the end of the segment (rockets).
     pub(crate) fn trace(&self, from: DVec3, dir: DVec3, max: f64, trees: bool) -> Trace {
+        self.trace_with(from, dir, max, trees, true)
+    }
+
+    /// The same; `people`: also stop on the crowd, the officers and the
+    /// police cars (the player's shots). The police's own rounds pass
+    /// through those: officers never hit bystanders or one another.
+    pub(crate) fn trace_with(&self, from: DVec3, dir: DVec3, max: f64, trees: bool, people: bool) -> Trace {
         let dir = dir.normalize_or_zero();
-        let (boxes, what) = self.shot_targets(from, dir, max);
+        let (boxes, what) = self.shot_targets(from, dir, max, people);
         let hit = arms::cast(&self.world, from, dir, max, &boxes);
         let mut out = Trace {
             t: hit.t,
@@ -441,8 +569,13 @@ impl Game {
                 out.what = Target::Building(t, i);
             }
         }
-        if let Some((t, who)) = self.world.crowd_ray(from, dir, hit.t) {
-            out = Trace { t, pos: from + dir * t, normal: -dir, what: Target::Ped(who) };
+        if people {
+            if let Some((t, who)) = self.world.crowd_ray(from, dir, out.t) {
+                out = Trace { t, pos: from + dir * t, normal: -dir, what: Target::Ped(who) };
+            }
+            if let Some((t, id)) = self.law.force.ray(from, dir, out.t) {
+                out = Trace { t, pos: from + dir * t, normal: -dir, what: Target::Cop(id) };
+            }
         }
         if trees && matches!(out.what, Target::Nothing) {
             use crate::world::WorldQuery;
@@ -477,8 +610,38 @@ impl Game {
                 self.arms.stats.car_hits += 1;
                 let left = self.world.damage_traffic(&body, arms::CAR_BULLET, dir * 0.15);
                 self.glass_and_sparks(hit.pos, n, 1.0);
+                // Whoever is driving gets out and runs, and reports it.
+                if self.world.traffic_driver_flees(&body, from).is_some() {
+                    self.crime(crate::wanted::Crime::ShootCar, body.pos);
+                    if let Some(a) = &self.audio {
+                        a.event(audio::Event::Voice { kind: audio::VoiceKind::Scream, gain: gain * 0.9, pan });
+                    }
+                }
                 if left.is_some_and(|h| h <= 0.0) {
                     self.ignite_car(body, false);
+                }
+            }
+            Target::Cop(id) => {
+                if let Some(killed) = self.law.force.hurt_officer(id, arms::RIFLE.damage, from) {
+                    self.arms.stats.ped_hits += 1;
+                    self.officer_hurt(id, killed, from);
+                }
+                let r = &mut self.rng;
+                for _ in 0..4 {
+                    self.arms.fx.push((hit.pos, render::Particle { vel: (dir.as_vec3() * r.range(1.0, 3.0) + r.dir() * 0.6).into(), life: r.range(0.3, 0.7), size0: 0.05, size1: 0.25, kind: crash::DUST, drag: 3.0, seed: r.f(), alpha: 0.35, ..Default::default() }));
+                }
+                if let Some(a) = &self.audio {
+                    a.event(audio::Event::Voice { kind: audio::VoiceKind::Scream, gain: gain * 0.8, pan });
+                }
+            }
+            Target::CopCar(id) => {
+                metal = true;
+                self.arms.stats.car_hits += 1;
+                self.glass_and_sparks(hit.pos, n, 1.0);
+                let left = self.law.force.hurt_unit(id, arms::CAR_BULLET, dir * 0.15);
+                self.crime(crate::wanted::Crime::ShootPolice, from);
+                if left.is_some_and(|h| h <= 0.0) {
+                    self.ignite_police_car(id, false);
                 }
             }
             Target::Wreck(i) => {
@@ -538,7 +701,12 @@ impl Game {
     /// leaves the traffic and burns until it goes up. `now`: it goes up at
     /// once (a rocket, a blast right next to it).
     fn ignite_car(&mut self, body: TrafficBody, now: bool) -> Option<usize> {
-        if body.kind == TrafficKind::Wreck || !self.world.remove_traffic(&body) {
+        if body.kind == TrafficKind::Wreck {
+            return None;
+        }
+        // The driver of a moving car gets out first (unless already gone).
+        self.world.traffic_driver_flees(&body, self.character.pos);
+        if !self.world.remove_traffic(&body) {
             return None;
         }
         let fuse = if now { 0.0 } else { arms::CAR_FUSE.0 + (arms::CAR_FUSE.1 - arms::CAR_FUSE.0) * self.rng.f() as f64 };
@@ -548,9 +716,8 @@ impl Game {
             self.status = t!("arms.car_on_fire").into();
             self.status_until = self.real + 2.5;
         }
-        if self.world.crowd_level > 0.02 {
-            self.raise_wanted(0.5);
-        }
+        // A destroyed car is always reported: by its driver, or the street.
+        self.crime(crate::wanted::Crime::Arson, body.pos);
         Some(self.add_wreck(w))
     }
 
@@ -564,7 +731,7 @@ impl Game {
         Some(self.add_wreck(w))
     }
 
-    fn add_wreck(&mut self, w: Wreck) -> usize {
+    pub(crate) fn add_wreck(&mut self, w: Wreck) -> usize {
         if self.arms.wrecks.len() >= arms::MAX_WRECKS {
             // The oldest burnt-out one goes; never one still waiting to go up.
             if let Some(i) = (0..self.arms.wrecks.len()).filter(|&i| !self.arms.wrecks[i].primed()).max_by(|&a, &b| self.arms.wrecks[a].age.total_cmp(&self.arms.wrecks[b].age)) {
@@ -573,11 +740,6 @@ impl Game {
         }
         self.arms.wrecks.push(w);
         self.arms.wrecks.len() - 1
-    }
-
-    pub(crate) fn raise_wanted(&mut self, by: f32) {
-        self.crowd_wanted = (self.crowd_wanted + by).min(5.0);
-        self.crowd_wanted_t = self.real;
     }
 
     fn step_rockets(&mut self, dt: f64) {
@@ -741,6 +903,37 @@ impl Game {
                 v.vel += (v.pos - at).normalize_or_zero() * (dmg(d) as f64 * 0.02).min(5.0);
             }
         }
+        // Officers and police cars.
+        let cops: Vec<(u32, f64)> = self.law.force.officers.iter().filter(|o| o.alive()).map(|o| (o.id, (o.body.pos + up * 0.9 - at).length())).filter(|(_, d)| *d < radius).collect();
+        for (id, d) in cops {
+            if let Some(killed) = self.law.force.hurt_officer(id, dmg(d), at) {
+                if by_player {
+                    self.officer_hurt(id, killed, at);
+                }
+            }
+        }
+        let cars: Vec<(u32, f64, DVec3)> = self.law.force.units.iter().map(|u| (u.id, ((u.car.pos + up * 0.7 - at).length() - u.car.width() * 0.5).max(0.0), u.car.pos)).filter(|(_, d, _)| *d < radius).collect();
+        for (id, d, pos) in cars {
+            if matches!(what, Target::CopCar(k) if k == id) || d < radius * 0.35 {
+                if let Some(i) = self.ignite_police_car(id, true) {
+                    self.detonate_wreck(i, pos - at);
+                }
+            } else {
+                let push = (pos - at).normalize_or_zero() * (dmg(d) as f64 * 0.04).min(6.0);
+                if let Some(h) = self.law.force.hurt_unit(id, dmg(d) * 0.7, push) {
+                    if by_player {
+                        self.crime(crate::wanted::Crime::ShootPolice, at);
+                    }
+                    if h <= 0.0 {
+                        if let Some(i) = self.ignite_police_car(id, false) {
+                            if let Some(f) = self.arms.wrecks.get_mut(i).and_then(|w| w.fuse.as_mut()) {
+                                *f = f.min(1.0 + d * 0.15);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // The player on foot.
         if matches!(self.mode, Mode::Walk | Mode::Fall) {
             let c = &mut self.character;
@@ -782,7 +975,7 @@ impl Game {
             self.world.add_crater(at, arms::BLAST_CRATER * power);
         }
         if by_player && self.world.crowd_level > 0.02 {
-            self.raise_wanted(0.5);
+            self.crime(crate::wanted::Crime::Explosion, at);
         }
     }
 
@@ -880,7 +1073,7 @@ impl Game {
     pub(crate) fn arms_instances(&mut self, cam: DVec3, rig: Option<&avatar::RigPose>, insts: &mut Vec<(u32, Inst)>) {
         self.arms.frame = None;
         let fixed = |m: Mat4, mesh: u32, insts: &mut Vec<(u32, Inst)>| insts.push((mesh, Inst { m: rows(m), tint: [0.0; 4], ext: [0.0, 1.0, 0.0, 2.0] }));
-        if let (Some(aim), Some(rig)) = (self.arms_pose(), rig) {
+        if let (Some(aim), Some(rig)) = (self.arms_pose().filter(|a| a.weapon != avatar::Held::Fists), rig) {
             let c = &self.character;
             let frame = if self.ground_first_person {
                 // In first person the body is not drawn and the eye sits on
@@ -897,6 +1090,7 @@ impl Game {
                 let o = match aim.weapon {
                     avatar::Held::Rifle => self.arms.aim_from + right * mix(0.17, 0.0) + u * (mix(-0.2, -0.135) - low) + f * mix(0.36, 0.3),
                     avatar::Held::Launcher => self.arms.aim_from + right * mix(0.22, 0.13) + u * (mix(-0.16, -0.11) - low) + f * mix(0.02, 0.06),
+                    avatar::Held::Fists => self.arms.aim_from,
                 };
                 (o, [-right, u, f])
             } else {
@@ -911,6 +1105,7 @@ impl Game {
             let (mesh, rocket) = match aim.weapon {
                 avatar::Held::Rifle => (arms::MESH_RIFLE, None),
                 avatar::Held::Launcher => (arms::MESH_LAUNCHER, (self.arms.arsenal.mag[Weapon::Bazooka.index()] > 0).then_some(arms::LAUNCHER_ROCKET)),
+                avatar::Held::Fists => unreachable!("the fists have no mesh"),
             };
             fixed(basis, mesh, insts);
             if let Some(nose) = rocket {
@@ -942,12 +1137,7 @@ impl Game {
 
     /// The wrecks as solid boxes for the player's car and body.
     pub(crate) fn wreck_bodies(&self, near: DVec3, radius: f64, out: &mut Vec<TrafficBody>) {
-        for (i, w) in self.arms.wrecks.iter().enumerate() {
-            if (w.pos - near).length() > radius + w.half[1] {
-                continue;
-            }
-            out.push(TrafficBody { kind: TrafficKind::Wreck, tile: TileId::new(0, 0, 0), index: i, model: w.model, colour: w.colour, pos: w.pos, yaw: w.yaw, half: w.half, velocity: DVec3::ZERO });
-        }
+        wrecks_as_bodies(&self.arms.wrecks, near, radius, out);
     }
 
     /// The weapon panel and the crosshair.
@@ -956,7 +1146,8 @@ impl Game {
     pub(crate) fn arms_panel(&self, ui: &mut egui::Ui) {
         use egui::{Color32, RichText};
         let a = &self.arms.arsenal;
-        if self.mode == Mode::Walk && (a.armed() || a.since_shot < 3.0) {
+        // (always on foot: there is always something in hand, if only the fists)
+        if self.mode == Mode::Walk {
             let (mag, spare) = a.ammo();
             {
                 egui::Frame::new().fill(Color32::from_black_alpha(150)).corner_radius(menu::R_WIDGET).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
@@ -993,11 +1184,18 @@ impl Game {
     pub(crate) fn arms_hud(&self, ctx: &egui::Context) {
         use egui::Color32;
         let a = &self.arms.arsenal;
-        if !self.shooter_mode() {
+        if !self.can_fight() {
             return;
         }
         let screen = ctx.content_rect();
         let c = screen.center();
+        if !a.armed() {
+            // The fists: a small dot, to show where a punch goes.
+            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("crosshair")));
+            p.circle_filled(c, 2.4, Color32::from_black_alpha(120));
+            p.circle_filled(c, 1.4, Color32::from_white_alpha(if self.arms.aiming { 230 } else { 150 }));
+            return;
+        }
         let fov = self.arms.fov.to_radians();
         let px = screen.height() / (2.0 * (fov * 0.5).tan());
         let gap = (a.spread(self.arms.aiming) as f32 * px).clamp(3.0, 60.0) + 2.0;
@@ -1173,9 +1371,19 @@ fn blast_cloud(fx: &mut Vec<(DVec3, render::Particle)>, r: &mut crash::Rng, at: 
 
 pub(crate) fn weapon_name(w: Weapon) -> &'static str {
     match w {
-        Weapon::Unarmed => t!("arms.unarmed"),
+        Weapon::Fists => t!("arms.fists"),
         Weapon::Rifle => t!("arms.rifle"),
         Weapon::Bazooka => t!("arms.bazooka"),
+    }
+}
+
+/// Wrecks within `radius` of `near` as solid boxes, added to `out`.
+pub(crate) fn wrecks_as_bodies(wrecks: &[Wreck], near: DVec3, radius: f64, out: &mut Vec<TrafficBody>) {
+    for (i, w) in wrecks.iter().enumerate() {
+        if (w.pos - near).length() > radius + w.half[1] {
+            continue;
+        }
+        out.push(TrafficBody { kind: TrafficKind::Wreck, tile: TileId::new(0, 0, 0), index: i, model: w.model, colour: w.colour, pos: w.pos, yaw: w.yaw, half: w.half, velocity: DVec3::ZERO });
     }
 }
 

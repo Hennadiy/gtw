@@ -112,7 +112,8 @@ pub struct Palette {
     pub shoe: [f32; 3],
 }
 
-/// One of four palettes; an out-of-range style falls back to the first.
+/// One of four palettes the player picks from, plus the police uniform
+/// (style 4); an out-of-range style falls back to the first.
 pub fn palette(style: u8) -> Palette {
     let p = |skin: [f32; 3], cloth: [f32; 3], pants: [f32; 3], hair: [f32; 3], shoe: [f32; 3]| Palette { skin, cloth, pants, hair, shoe };
     match style as usize {
@@ -120,6 +121,9 @@ pub fn palette(style: u8) -> Palette {
         1 => p([0.42, 0.27, 0.18], [0.14, 0.18, 0.08], [0.035, 0.05, 0.10], [0.03, 0.025, 0.02], [0.30, 0.30, 0.30]),
         // Slate hoodie + charcoal jeans + blonde hair + red sneakers
         2 => p([0.62, 0.45, 0.34], [0.16, 0.19, 0.25], [0.06, 0.06, 0.07], [0.50, 0.36, 0.16], [0.55, 0.12, 0.08]),
+        // Police uniform (`police::STYLE`, not a player choice): navy shirt
+        // and trousers, short dark hair, black boots.
+        4 => p([0.40, 0.26, 0.17], [0.018, 0.03, 0.085], [0.012, 0.018, 0.05], [0.025, 0.02, 0.015], [0.015, 0.015, 0.015]),
         // Crimson hoodie + black jeans + black hair + white sneakers
         3 => p([0.30, 0.19, 0.12], [0.34, 0.05, 0.05], [0.03, 0.03, 0.035], [0.02, 0.02, 0.02], [0.60, 0.60, 0.58]),
         // Charcoal hoodie + indigo jeans + brown hair + white sneakers
@@ -174,6 +178,9 @@ pub struct Motion {
     /// A weapon in hand: the arms hold it and the chest turns into it (see
     /// [`weapon_mount`]). Only on foot, not while falling or rolling.
     pub aim: Option<Aim>,
+    /// 0 on land .. 1 swimming: the arms sweep a breaststroke (or scull,
+    /// treading water) and the legs kick slowly below the surface.
+    pub swim: f64,
 }
 
 /// Which weapon the avatar holds, which way it points and how far it is
@@ -183,14 +190,20 @@ pub struct Aim {
     pub weapon: Held,
     /// Up (+) or down (-) from level (rad).
     pub pitch: f32,
-    /// 0 carried low and ready .. 1 shouldered and aimed.
+    /// 0 carried low and ready .. 1 shouldered and aimed. With the fists:
+    /// 0 arms swinging as they walk .. 1 the guard up.
     pub raise: f32,
+    /// The fists only: a jab's reach, 0 (in the guard) .. 1 (arm out);
+    /// positive with the right hand, negative with the left.
+    pub punch: f32,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Held {
     Rifle,
     Launcher,
+    /// Bare hands: a boxer's guard and jabs, no weapon to draw.
+    Fists,
 }
 
 /// A rigid pose: one local transform per part, relative to the body's feet
@@ -1085,6 +1098,125 @@ fn car_recovery(m: &Motion, progress: f32) -> Angles {
     blend(down, locomotion(m), smooth(0.48, 1.0, p))
 }
 
+/// A pedestrian who has been struck: thrown by a car, knocked down by a
+/// shot, lying in the road, or getting back up. The pedestrian simulation
+/// works out the body's motion; this is only the shape it is drawn in.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct Struck {
+    /// Head over heels (rad, about the body's left axis): positive pitches it
+    /// face down, so -π/2 lies on the back and +π/2 on the front.
+    pub spin: f32,
+    /// About the spine (rad), turning the body over as it rolls.
+    pub roll: f32,
+    /// 0..1: flailing, as in the air or tumbling fast.
+    pub air: f32,
+    /// 0..1: drawn up into a crouch, on the way back up.
+    pub crouch: f32,
+    /// 0..1: standing again (also a stagger that does not go down).
+    pub stand: f32,
+    /// Seconds since the blow, for the flailing.
+    pub t: f32,
+    /// Lie and flail the other way round, so two bodies differ.
+    pub mirror: bool,
+}
+
+/// Arms thrown up and out, the legs swept from under the body and kicking:
+/// a body in the air after a car has hit it.
+fn flail(t: f32) -> Angles {
+    let w = |f: f32, p: f32| (t * f + p).sin();
+    Angles {
+        legs: [
+            Leg { hip: -0.75 + 0.35 * w(7.0, 0.0), knee: 0.95 + 0.35 * w(9.0, 1.0), ankle: 0.25, yaw: 0.1, out: 0.28 },
+            Leg { hip: 0.25 + 0.4 * w(6.0, 2.0), knee: 0.55 + 0.3 * w(8.0, 0.5), ankle: 0.15, yaw: -0.1, out: 0.34 },
+        ],
+        arms: [Arm { swing: -2.3 + 0.5 * w(8.0, 0.3), out: 1.05, elbow: -0.55 }, Arm { swing: -1.35 + 0.55 * w(7.0, 2.2), out: 1.35, elbow: -0.85 }],
+        lean: -0.25,
+        twist: 0.22 * w(3.0, 0.0),
+        tilt: 0.15,
+        sway: 0.0,
+        head: 0.35,
+        rise: 0.0,
+        shift: 0.0,
+    }
+}
+
+/// Limp on the ground: arms flung out along it, one leg straight and one
+/// bent. Face up the bent knee stands up and the head falls back; face down
+/// the arms lie flat beside the head and a shin is lifted off the ground,
+/// so in neither case is the body propped up on a limb.
+fn sprawl(face_down: bool) -> Angles {
+    if face_down {
+        Angles {
+            legs: [Leg { hip: 0.06, knee: 0.15, ankle: 0.55, yaw: 0.2, out: 0.24 }, Leg { hip: 0.12, knee: 0.85, ankle: 0.4, yaw: -0.1, out: 0.12 }],
+            arms: [Arm { swing: 0.12, out: 1.45, elbow: -0.15 }, Arm { swing: 0.35, out: 0.5, elbow: -0.1 }],
+            lean: -0.04,
+            twist: 0.12,
+            tilt: 0.1,
+            sway: 0.0,
+            head: 0.12,
+            rise: 0.0,
+            shift: 0.0,
+        }
+    } else {
+        Angles {
+            legs: [Leg { hip: -0.08, knee: 0.18, ankle: 0.45, yaw: 0.25, out: 0.26 }, Leg { hip: -0.55, knee: 1.05, ankle: 0.3, yaw: -0.15, out: 0.08 }],
+            arms: [Arm { swing: -0.15, out: 1.4, elbow: -0.35 }, Arm { swing: -0.05, out: 0.55, elbow: -0.25 }],
+            lean: 0.05,
+            twist: 0.18,
+            tilt: 0.12,
+            sway: 0.0,
+            head: 0.3,
+            rise: 0.0,
+            shift: 0.0,
+        }
+    }
+}
+
+/// Knees drawn up and hands to the ground: halfway between lying and
+/// standing, sitting up from the back or pushing up from the front.
+fn crouch() -> Angles {
+    Angles {
+        legs: [Leg { hip: -1.55, knee: 2.05, ankle: -0.35, yaw: 0.0, out: 0.16 }, Leg { hip: -1.35, knee: 1.9, ankle: -0.3, yaw: 0.0, out: 0.12 }],
+        arms: [Arm { swing: -0.55, out: 0.35, elbow: -0.5 }, Arm { swing: -0.75, out: 0.3, elbow: -0.6 }],
+        lean: 0.45,
+        twist: 0.0,
+        tilt: 0.0,
+        sway: 0.0,
+        head: -0.15,
+        rise: -0.2,
+        shift: 0.0,
+    }
+}
+
+fn mirrored(a: Angles) -> Angles {
+    let leg = |l: Leg| Leg { yaw: -l.yaw, ..l };
+    Angles { legs: [leg(a.legs[1]), leg(a.legs[0])], arms: [a.arms[1], a.arms[0]], twist: -a.twist, tilt: -a.tilt, sway: -a.sway, ..a }
+}
+
+/// The rig of a struck pedestrian. The body turns about its hips by `spin`
+/// and `roll`, and is then set down so that its lowest point (a shoulder, a
+/// heel, a hand) is on the ground: the caller lifts it by how high the body
+/// is above the ground.
+pub fn struck(s: &Struck) -> RigPose {
+    // Which way the front faces once the spin and roll lay it down.
+    let down = s.spin.sin() * s.roll.cos();
+    let mut a = blend(sprawl(false), sprawl(true), smooth(-0.35, 0.35, down));
+    a = blend(a, crouch(), s.crouch);
+    a = blend(a, locomotion(&Motion::default()), s.stand);
+    a = blend(a, flail(s.t), s.air);
+    if s.mirror {
+        a = mirrored(a);
+    }
+    let mut rig = build(&a);
+    let pivot = HIP_Y + a.rise;
+    let turn = at(0.0, pivot, a.shift) * rx(s.spin) * ry(s.roll) * at(0.0, -pivot, -a.shift);
+    for part in rig.parts.iter_mut() {
+        *part = turn * *part;
+    }
+    ground_contact(&mut rig, 0.012, 1.0);
+    rig
+}
+
 fn blend_angle(a: f32, b: f32, k: f32) -> f32 {
     let d = (b - a + PI).rem_euclid(TAU) - PI;
     a + d * k
@@ -1194,10 +1326,83 @@ pub fn pose(m: &Motion) -> RigPose {
             rig.translated(0.0, lift, 0.0);
         }
     }
+    if m.swim > 0.01 {
+        swim_arms(&mut rig, m);
+        return rig;
+    }
     if let Some(aim) = m.aim.filter(|_| fall + chute < 0.01) {
-        hold(&mut rig, &aim);
+        if aim.weapon == Held::Fists {
+            fists(&mut rig, &aim);
+        } else {
+            hold(&mut rig, &aim);
+        }
     }
     rig
+}
+
+/// The fists: both hands come up into a guard in front of the chin, and a
+/// jab drives one of them straight out, the chest turning behind it.
+/// Wrist targets are from each shoulder, in the chest's frame (x left, y
+/// up, z forward), placed with the same two-bone IK as a held weapon.
+fn fists(rig: &mut RigPose, aim: &Aim) {
+    let g = smooth01(aim.raise);
+    let punch = if aim.punch.is_finite() { aim.punch.clamp(-1.0, 1.0) } else { 0.0 };
+    if g <= 0.001 && punch == 0.0 {
+        return;
+    }
+    // A right jab brings the right shoulder forward (and a left one the left).
+    let chest = rig.parts[TORSO] * ry(0.32 * punch * g.max(0.5));
+    rig.parts[TORSO] = chest;
+    for (side, (ua, fa, ha)) in [(-1.0f32, (UARM_R, FARM_R, HAND_R)), (1.0, (UARM_L, FARM_L, HAND_L))] {
+        // (side: -1 is the right arm, whose shoulder is at -x)
+        let ext = smooth01(if side < 0.0 { punch.max(0.0) } else { (-punch).max(0.0) });
+        let hang = Vec3::new(side * 0.04, -0.50, 0.06);
+        let guard = Vec3::new(-side * 0.09, -0.10, 0.26);
+        let jab = Vec3::new(-side * 0.15, 0.0, 0.58);
+        let d = hang.lerp(guard, g).lerp(jab, ext);
+        let shoulder = Vec3::new(side * SHOULDER_X, SHOULDER_DY, 0.0);
+        let (out, swing, elbow) = arm_to(d, side);
+        rig.parts[ua] = chest * at(shoulder.x, shoulder.y, shoulder.z) * rz(side * out) * rx(swing);
+        rig.parts[fa] = rig.parts[ua] * at(0.0, -UPPER_ARM, 0.0) * rx(elbow);
+        rig.parts[ha] = rig.parts[fa] * at(0.0, -FOREARM, 0.0) * rx(-0.08);
+    }
+}
+
+/// The arms in the water: a breaststroke while swimming (reach forward
+/// together, sweep out and back, hands in to the chest), sculling at the
+/// sides while treading water. Wrist targets from each shoulder in the
+/// chest's frame, through the same IK as the fists.
+fn swim_arms(rig: &mut RigPose, m: &Motion) {
+    let chest = rig.parts[TORSO];
+    let stroke = (m.speed / 0.6).clamp(0.0, 1.0) as f32;
+    // One stroke per two of the controller's "steps" (half turns).
+    let t = (m.phase.rem_euclid(std::f64::consts::TAU) / std::f64::consts::TAU) as f32;
+    let scull = (m.time as f32 * 4.0).sin();
+    for (side, (ua, fa, ha)) in [(-1.0f32, (UARM_R, FARM_R, HAND_R)), (1.0, (UARM_L, FARM_L, HAND_L))] {
+        let reach = Vec3::new(-side * 0.08, -0.02, 0.50);
+        let sweep = Vec3::new(side * 0.36, -0.08, 0.20);
+        let tuck = Vec3::new(-side * 0.07, -0.16, 0.16);
+        // reach -> sweep (0..0.4), sweep -> tuck (0.4..0.7), tuck -> reach (0.7..1)
+        let swim = if t < 0.4 {
+            reach.lerp(sweep, smooth01(t / 0.4))
+        } else if t < 0.7 {
+            sweep.lerp(tuck, smooth01((t - 0.4) / 0.3))
+        } else {
+            tuck.lerp(reach, smooth01((t - 0.7) / 0.3))
+        };
+        let tread = Vec3::new(side * (0.30 + 0.06 * scull), -0.30, 0.18 + 0.08 * scull * side);
+        let d = tread.lerp(swim, stroke);
+        let shoulder = Vec3::new(side * SHOULDER_X, SHOULDER_DY, 0.0);
+        let (out, swing, elbow) = arm_to(d, side);
+        rig.parts[ua] = chest * at(shoulder.x, shoulder.y, shoulder.z) * rz(side * out) * rx(swing);
+        rig.parts[fa] = rig.parts[ua] * at(0.0, -UPPER_ARM, 0.0) * rx(elbow);
+        rig.parts[ha] = rig.parts[fa] * at(0.0, -FOREARM, 0.0) * rx(-0.08);
+    }
+}
+
+fn smooth01(x: f32) -> f32 {
+    let x = if x.is_finite() { x.clamp(0.0, 1.0) } else { 0.0 };
+    x * x * (3.0 - 2.0 * x)
 }
 
 /// How far short of the grip the wrist stops: the hand closes round it.
@@ -1228,6 +1433,8 @@ fn aim_layout(aim: &Aim) -> (Vec3, Mat4, Mat4, f32, Vec3, Vec3) {
             let pitch = mix(-0.22, p, r);
             (Vec3::new(-0.15, 0.47, -0.02), rx(-pitch), Mat4::IDENTITY, mix(-0.15, -0.3, r), arms::LAUNCHER_GRIP, arms::LAUNCHER_FORE)
         }
+        // Nothing is held: the mount is the right fist's guard, level.
+        Held::Fists => (Vec3::new(-0.10, 0.28, 0.26), rx(-p), Mat4::IDENTITY, 0.0, Vec3::ZERO, Vec3::ZERO),
     }
 }
 
@@ -1775,12 +1982,48 @@ mod tests {
     }
 
     #[test]
+    fn the_fists_guard_and_jab_with_alternate_hands() {
+        let fists = |raise: f32, punch: f32| pose(&Motion { aim: Some(Aim { weapon: Held::Fists, pitch: 0.0, raise, punch }), ..standing() });
+        let wrist = |rig: &RigPose, hand: usize| point(rig, hand, Vec3::ZERO);
+        let down = pose(&standing());
+        let guard = fists(1.0, 0.0);
+        assert!(guard.is_finite());
+        for hand in [HAND_L, HAND_R] {
+            assert!(wrist(&guard, hand).y > wrist(&down, hand).y + 0.3, "the guard brings the fists up");
+            assert!(wrist(&guard, hand).z > 0.15, "in front of the body");
+        }
+        let right = fists(1.0, 1.0);
+        let left = fists(1.0, -1.0);
+        assert!(right.is_finite() && left.is_finite());
+        assert!(wrist(&right, HAND_R).z > wrist(&guard, HAND_R).z + 0.2, "a right jab drives the right fist out");
+        assert!(wrist(&left, HAND_L).z > wrist(&guard, HAND_L).z + 0.2, "a left jab drives the left fist out");
+        assert!((wrist(&right, HAND_L) - wrist(&guard, HAND_L)).length() < 0.2, "the other hand stays in the guard");
+        // Arms down and no jab: just walking about, the pose is untouched.
+        assert_eq!(fists(0.0, 0.0).parts[HAND_R], down.parts[HAND_R]);
+    }
+
+    #[test]
+    fn the_swim_strokes_are_finite_and_keep_the_hands_in_reach() {
+        for speed in [0.0, 0.5, 1.3, 2.2] {
+            for k in 0..16 {
+                let m = Motion { speed, forward: speed, phase: k as f64 * 0.4, time: k as f64 * 0.3, swim: 1.0, ..standing() };
+                let rig = pose(&m);
+                assert!(rig.is_finite(), "speed {speed}, phase {k}");
+                for (hand, shoulder) in [(HAND_L, UARM_L), (HAND_R, UARM_R)] {
+                    let d = (point(&rig, hand, Vec3::ZERO) - point(&rig, shoulder, Vec3::ZERO)).length();
+                    assert!(d <= UPPER_ARM + FOREARM + 0.01, "the arm stays in one piece: {d:.2}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn both_hands_hold_the_weapon_and_it_points_where_aimed() {
         use crate::arms;
         for (weapon, grips) in [(Held::Rifle, [arms::RIFLE_GRIP, arms::RIFLE_FORE]), (Held::Launcher, [arms::LAUNCHER_GRIP, arms::LAUNCHER_FORE])] {
             for pitch in [-0.6f32, 0.0, 0.5] {
                 for speed in [0.0, 1.6, 4.5] {
-                    let aim = Aim { weapon, pitch, raise: 1.0 };
+                    let aim = Aim { weapon, pitch, raise: 1.0, punch: 0.0 };
                     let m = Motion { speed, forward: speed, phase: 0.7, aim: Some(aim), ..standing() };
                     let rig = pose(&m);
                     assert!(rig.is_finite());
@@ -1799,8 +2042,8 @@ mod tests {
             }
         }
         // Shouldered, the rifle's sight is at the eye; the launcher rests on the shoulder.
-        let rig = pose(&Motion { aim: Some(Aim { weapon: Held::Rifle, pitch: 0.0, raise: 1.0 }), ..standing() });
-        let sight = weapon_mount(&rig, &Aim { weapon: Held::Rifle, pitch: 0.0, raise: 1.0 }).transform_point3(Vec3::new(0.0, 0.098, 0.0));
+        let rig = pose(&Motion { aim: Some(Aim { weapon: Held::Rifle, pitch: 0.0, raise: 1.0, punch: 0.0 }), ..standing() });
+        let sight = weapon_mount(&rig, &Aim { weapon: Held::Rifle, pitch: 0.0, raise: 1.0, punch: 0.0 }).transform_point3(Vec3::new(0.0, 0.098, 0.0));
         let eye = crate::character::EYE as f32;
         assert!((sight.y - eye).abs() < 0.12, "the sight at {:.2} m, the eye at {eye}", sight.y);
         // Without a weapon the arms are left to the gait.
@@ -1832,6 +2075,31 @@ mod tests {
         }
         assert_eq!(palette(0), palette(255));
         assert_ne!(palette(0), palette(1));
+    }
+
+    /// A struck body lies flat on the ground on its back or front, is never
+    /// below the ground however it turns in the air, and stands as tall as
+    /// anyone once back up.
+    #[test]
+    fn struck_bodies_lie_on_the_ground_and_stand_back_up() {
+        let head = |r: &RigPose| r.parts[HEAD].transform_point3(Vec3::ZERO).y;
+        use std::f32::consts::FRAC_PI_2;
+        for spin in [-FRAC_PI_2, FRAC_PI_2, FRAC_PI_2 + TAU] {
+            for mirror in [false, true] {
+                let rig = struck(&Struck { spin, mirror, ..Default::default() });
+                assert!(rig.is_finite());
+                assert!((rig.mesh_low() - 0.012).abs() < 1e-3, "spin {spin}: on the ground");
+                assert!(head(&rig) < 0.45, "spin {spin}: lying, head at {:.2} m", head(&rig));
+            }
+        }
+        for i in 0..40 {
+            let k = Struck { spin: i as f32 * 0.37 - 7.0, roll: i as f32 * 0.21, air: (i % 3) as f32 * 0.5, t: i as f32 * 0.05, ..Default::default() };
+            let rig = struck(&k);
+            assert!(rig.is_finite() && (rig.mesh_low() - 0.012).abs() < 1e-3, "{k:?}");
+        }
+        let standing = head(&pose(&Motion::default()));
+        let up = struck(&Struck { stand: 1.0, ..Default::default() });
+        assert!((head(&up) - standing).abs() < 0.05, "back up: head at {:.2} m against {standing:.2}", head(&up));
     }
 
     #[test]

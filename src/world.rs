@@ -72,10 +72,28 @@ struct BTile {
 }
 /// How far from the camera a floodlight still lights the ground (m).
 const FLOOD_REACH: f64 = 3000.0;
-/// Every moving car this close to the camera is drawn, whatever the time of
-/// day. All traffic is solid to the player, so a car it can hit must never be
-/// invisible: the activity share thins out only the far ones.
-const CAR_NEAR_DRAW: f64 = 300.0;
+/// A car may come out onto the road or go in (`Car::out`) beyond this
+/// distance from the camera, where a car is a few pixels across (m)...
+const FLIP_FAR: f64 = 650.0;
+/// ...or beyond this one when it is out of the view (m).
+const FLIP_NEAR: f64 = 45.0;
+/// The crowd's time-of-day thinning spares everyone within this distance of
+/// the player, and lets someone already drawn stay until `CROWD_THIN_FAR`;
+/// people are turned out or in only beyond `CROWD_FLIP_NEAR` from the
+/// camera and out of its view, or beyond the crowd's draw distance (m).
+const CROWD_THIN_NEAR: f64 = 65.0;
+const CROWD_THIN_FAR: f64 = 85.0;
+const CROWD_FLIP_NEAR: f64 = 25.0;
+/// For this long after the focus jumps (a new game, a teleport) cars come
+/// out anywhere, so the streets are full from the first frame (s).
+const TRAFFIC_WARM: f32 = 3.0;
+/// A focus move this large between two traffic steps is a jump (m).
+const TRAFFIC_JUMP: f64 = 1500.0;
+/// Cars within this distance of the focus look out for one another and
+/// crash; beyond it nobody can see them meet (m).
+const TRAFFIC_LOOKOUT: f32 = 600.0;
+/// Crashes between cars are heard within this distance of the focus (m).
+const TRAFFIC_HEAR: f64 = 250.0;
 /// A mast's floodlights: about 1e5 cd on the beam's axis (Globals units, as
 /// the landing lights: cd / 1e4 / pi, times 60), and the beam's half-angle.
 const FLOOD_I: f32 = 1.0e5 / 1.0e4 / std::f32::consts::PI * 60.0;
@@ -155,6 +173,10 @@ pub enum TrafficKind {
     /// A burnt-out car (`arms::Wreck`, owned by the game): solid, but not
     /// part of any tile's traffic.
     Wreck,
+    /// A police car (`police::Unit`, owned by the game; `index` is its id).
+    Police,
+    /// The player's own car, as police cars see it.
+    Player,
 }
 
 /// One car as the player's physics sees it: an oriented box in the planet frame.
@@ -176,6 +198,15 @@ pub struct TrafficBody {
     pub half: [f64; 2],
     /// Velocity in the planet frame (m/s).
     pub velocity: DVec3,
+}
+
+/// A traffic noise for the audio mix (planet frame).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum TrafficSound {
+    /// Two cars met at this closing speed (m/s).
+    Crash { pos: DVec3, speed: f32 },
+    /// A car kept waiting by the player sounded its horn.
+    Horn { pos: DVec3 },
 }
 
 /// Where the player is, so that traffic can brake for them.
@@ -467,6 +498,14 @@ pub struct World {
     wanted: Vec<(f32, TileId)>,
     in_view: Vec<bool>,
     frustum: Option<Frustum>,
+    /// the camera the frustum was taken from
+    view_cam: Option<DVec3>,
+    /// where traffic was last stepped around, and how long cars may still
+    /// come out in view after a jump (see `update_traffic`)
+    traffic_focus: Option<DVec3>,
+    traffic_warm: f32,
+    /// the cars setting traffic was last stepped with
+    traffic_share: f32,
     /// (centre, radius) of the most recent craters
     pub craters: Vec<(DVec3, f32)>,
     pub tree_dims: Vec<TreeDim>,
@@ -507,7 +546,7 @@ impl Frustum {
 impl World {
     pub fn new(loader: Loader, max_zoom: u8) -> Self {
         let photo = Some(Box::new(crate::tiles3d::Photo::new(loader.src.google.clone(), Some(loader.src.clone()))));
-        Self { photo, flat: None, loader, tiles: HashMap::default(), builds: HashMap::default(), frame: 0, in_flight: 0, max_zoom, lod_k: 0.62, reach_k: 1.0, city_k: 1.0, tile_cap: 700, spare_builds: 12, max_build_jobs: 12, tree_far: 3200.0, tree_imp_k: 1.0, cars: (1.0, 2200.0, 1100.0), buildings_on: true, draw: Vec::new(), draw_shore: Vec::new(), draw_b: Vec::new(), wanted: Vec::new(), in_view: Vec::new(), frustum: None, craters: Vec::new(), tree_dims: Vec::new(), tick: 0, stats: (0, 0, 0), last_update: None, uploads: VecDeque::new(), fields: HashMap::default(), ocean: crate::ocean::Ocean::new(), crowd_alarms: Vec::new(), crowd_level: 0.0, crowd_pending: Vec::new(), test_traffic: None }
+        Self { photo, flat: None, loader, tiles: HashMap::default(), builds: HashMap::default(), frame: 0, in_flight: 0, max_zoom, lod_k: 0.62, reach_k: 1.0, city_k: 1.0, tile_cap: 700, spare_builds: 12, max_build_jobs: 12, tree_far: 3200.0, tree_imp_k: 1.0, cars: (1.0, 2200.0, 1100.0), buildings_on: true, draw: Vec::new(), draw_shore: Vec::new(), draw_b: Vec::new(), wanted: Vec::new(), in_view: Vec::new(), frustum: None, view_cam: None, traffic_focus: None, traffic_warm: 0.0, traffic_share: 1.0, craters: Vec::new(), tree_dims: Vec::new(), tick: 0, stats: (0, 0, 0), last_update: None, uploads: VecDeque::new(), fields: HashMap::default(), ocean: crate::ocean::Ocean::new(), crowd_alarms: Vec::new(), crowd_level: 0.0, crowd_pending: Vec::new(), test_traffic: None }
     }
 
     /// Tiles wanted but not yet asked for (at most 28 are on their way at once).
@@ -977,11 +1016,11 @@ impl World {
                 let Some(BSlot::Ready(b)) = self.builds.get(&id) else { continue };
                 let up = b.center.normalize().as_vec3();
                 for (i, car) in b.cars.iter().enumerate() {
-                    if b.net.paths.get(car.path as usize).is_none_or(|path| path.hidden) {
+                    if !car.out || b.net.paths.get(car.path as usize).is_none_or(|path| path.hidden) {
                         continue;
                     }
-                    let (rel, dir) = cars::pose(&b.net, car, up);
-                    let pos = b.center + (rel + car.shift).as_dvec3();
+                    let (rel, dir) = cars::drawn(&b.net, car, up);
+                    let pos = b.center + rel.as_dvec3();
                     let d = (pos - p).length();
                     if d > radius || best.as_ref().is_some_and(|(bd, _, _, _)| *bd <= d) {
                         continue;
@@ -1022,11 +1061,11 @@ impl World {
                 }
                 let up = b.center.normalize().as_vec3();
                 for (i, car) in b.cars.iter().enumerate() {
-                    if b.net.paths.get(car.path as usize).is_none_or(|path| path.hidden) {
+                    if !car.out || b.net.paths.get(car.path as usize).is_none_or(|path| path.hidden) {
                         continue;
                     }
-                    let (rel, dir) = cars::pose(&b.net, car, up);
-                    let pos = b.center + (rel + car.shift).as_dvec3();
+                    let (rel, dir) = cars::drawn(&b.net, car, up);
+                    let pos = b.center + rel.as_dvec3();
                     let half = cars::player_geom(car.model).half;
                     if (pos - p).length() > radius + half[1] {
                         continue;
@@ -1086,7 +1125,7 @@ impl World {
                 pk.shift += shove.as_vec3();
                 pk.bump += velocity.as_vec3();
             }
-            TrafficKind::Wreck => {}
+            TrafficKind::Wreck | TrafficKind::Police | TrafficKind::Player => {}
         }
     }
 
@@ -1114,8 +1153,40 @@ impl World {
                 pk.bump += push;
                 Some(crate::arms::CAR_HEALTH - pk.wear)
             }
-            TrafficKind::Wreck => None,
+            TrafficKind::Wreck | TrafficKind::Police | TrafficKind::Player => None,
         }
+    }
+
+    /// The driver of a moving traffic car that comes under fire gets out
+    /// and runs from `threat` (planet frame): the car stops for good where
+    /// it is, and a fleeing person joins the tile's crowd at the door on
+    /// the side away from the threat, through the crowd's usual path. Once
+    /// per car; parked cars have nobody in them. Returns where the driver
+    /// got out.
+    pub fn traffic_driver_flees(&mut self, body: &TrafficBody, threat: DVec3) -> Option<DVec3> {
+        if body.kind != TrafficKind::Moving || !threat.is_finite() {
+            return None;
+        }
+        let Some(BSlot::Ready(b)) = self.builds.get_mut(&body.tile) else { return None };
+        let car = b.cars.get_mut(body.index).filter(|c| c.model == body.model)?;
+        if car.abandoned {
+            return None;
+        }
+        car.abandoned = true;
+        let (path, s, seed) = (car.path, car.s, (car.s.to_bits() ^ car.path.wrapping_mul(2654435761)) | 1);
+        let up = body.pos.normalize();
+        let (e, n, _) = geo::enu(body.pos);
+        let fwd = e * body.yaw.sin() + n * body.yaw.cos();
+        let right = fwd.cross(up).normalize_or_zero();
+        let side = if (threat - body.pos).dot(right) > 0.0 { -1.0 } else { 1.0 };
+        let door = body.pos + right * (side * (body.half[0] + 0.55)) + fwd * 0.3;
+        let tile_up = b.center.normalize().as_vec3();
+        let ped = pedestrians::escapee(&b.net, path, s, (door - b.center).as_vec3(), (threat - b.center).as_vec3(), seed, tile_up);
+        if let (Some(ped), Some(peds)) = (ped, b.peds.as_mut()) {
+            peds.push(ped);
+        }
+        self.add_crowd_alarm(body.pos, pedestrians::AlarmKind::Gunfire, 1.0);
+        Some(door)
     }
 
     /// Hit points a car has left against weapons.
@@ -1124,7 +1195,7 @@ impl World {
         let wear = match body.kind {
             TrafficKind::Moving => b.cars.get(body.index).filter(|c| c.model == body.model)?.wear,
             TrafficKind::Parked => b.parked.get(body.index).filter(|p| p.model == body.model)?.wear,
-            TrafficKind::Wreck => return None,
+            TrafficKind::Wreck | TrafficKind::Police | TrafficKind::Player => return None,
         };
         Some(crate::arms::CAR_HEALTH - wear)
     }
@@ -1492,10 +1563,35 @@ impl World {
 
     /// Drive the traffic on the tiles around a point. `player` is where the
     /// person on foot or the car being driven is, so traffic can brake for them.
-    pub fn update_traffic(&mut self, dt: f32, focus: DVec3, player: Option<PlayerPresence>) {
+    /// `activity` is how busy the roads are at this hour (`cars::activity`).
+    ///
+    /// The time of day and the cars setting decide which cars are out on the
+    /// road (`Car::out`), but a car only comes out or goes in where the camera
+    /// cannot see it: far off, behind the camera, on a tile that is still
+    /// fading in, or just after a jump such as a teleport. Traffic never pops
+    /// into view or vanishes from it.
+    ///
+    /// Returns the crashes between cars, and the horns, near enough to hear.
+    pub fn update_traffic(&mut self, dt: f32, focus: DVec3, player: Option<PlayerPresence>, activity: f32) -> Vec<TrafficSound> {
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
-        let mut exits: Vec<(TileId, cars::Exit, glam::Vec3)> = Vec::new();
+        // A jump, or a change to the cars setting, fills the streets at once.
+        if self.traffic_focus.is_none_or(|f| (f - focus).length() > TRAFFIC_JUMP) || self.traffic_share != self.cars.0 {
+            self.traffic_warm = TRAFFIC_WARM;
+        }
+        self.traffic_focus = Some(focus);
+        self.traffic_share = self.cars.0;
+        self.traffic_warm = (self.traffic_warm - dt).max(0.0);
+        let on = self.cars.0 > 0.0;
+        let share = activity * self.cars.0;
+        let warm = self.traffic_warm > 0.0;
+        let (cam, fr) = (self.view_cam.unwrap_or(focus), self.frustum.clone());
+        let unseen = |pos: DVec3| {
+            let d = (pos - cam).length();
+            d > FLIP_FAR || (d > FLIP_NEAR && fr.as_ref().is_some_and(|f| !f.sphere(pos - cam, 8.0)))
+        };
+        let mut sounds = Vec::new();
+        let mut exits: Vec<(TileId, cars::Exit, glam::Vec3, glam::Vec3)> = Vec::new();
         for (id, slot) in self.builds.iter_mut() {
             let BSlot::Ready(b) = slot else { continue };
             if (b.center - focus).length() > 2600.0 + b.radius {
@@ -1503,11 +1599,45 @@ impl World {
             }
             let up = b.center.normalize().as_vec3();
             if !b.cars.is_empty() {
-                let near = player.filter(|p| (p.pos - b.center).length() <= p.radius() + b.radius + 30.0).map(|p| ((p.pos - b.center).as_vec3(), p.radius() as f32));
+                let near = player.filter(|p| (p.pos - b.center).length() <= p.radius() + b.radius + 30.0).map(|p| cars::Presence { pos: (p.pos - b.center).as_vec3(), radius: p.radius() as f32 });
+                let people: Vec<Vec3> = b.peds.as_deref().map_or(Vec::new(), |peds| peds.iter().filter_map(|p| pedestrians::in_the_road(&b.net, p, up)).collect());
+                let inp = cars::StepIn { dt, up, tick, player: near, focus: Some(((focus - b.center).as_vec3(), TRAFFIC_LOOKOUT)), people: &people };
                 let mut cs = std::mem::take(&mut b.cars);
-                for e in cars::step(&b.net, &mut cs, dt, up, tick, near) {
-                    let was = cars::pose(&b.net, &e.car, up).0;
-                    exits.push((*id, e, was));
+                let res = cars::step(&b.net, &mut cs, &inp);
+                for e in res.exits {
+                    let (was, dir) = cars::drawn(&b.net, &e.car, up);
+                    exits.push((*id, e, was, dir));
+                }
+                for (at, speed) in res.crashes {
+                    let pos = b.center + at.as_dvec3();
+                    if (pos - focus).length() < TRAFFIC_HEAR {
+                        sounds.push(TrafficSound::Crash { pos, speed });
+                    }
+                }
+                sounds.extend(res.horns.into_iter().map(|at| TrafficSound::Horn { pos: b.center + at.as_dvec3() }));
+                // Out or in, where nobody sees it happen. With the cars setting
+                // off nothing is drawn at all, and the choice waits for it to
+                // come back on.
+                let free = warm || b.shown < 1.0;
+                for i in (0..cs.len()).filter(|_| on) {
+                    let want = on && cs[i].rank <= share;
+                    if want == cs[i].out {
+                        continue;
+                    }
+                    let hidden = b.net.paths[cs[i].path as usize].hidden;
+                    let pos = b.center + cars::drawn(&b.net, &cs[i], up).0.as_dvec3();
+                    if !(free || hidden || unseen(pos)) {
+                        continue;
+                    }
+                    if want && !cars::room_for(&b.net, &cs, i, up) {
+                        continue;
+                    }
+                    cs[i].out = want;
+                    // Taken off the road out of sight, an abandoned car is
+                    // a fresh one with a driver when it next comes out.
+                    if !want {
+                        cs[i].abandoned = false;
+                    }
                 }
                 b.cars = cs;
             }
@@ -1519,7 +1649,7 @@ impl World {
             }
         }
         let size = 1i64 << DATA_ZOOM;
-        for (from, e, was) in exits {
+        for (from, e, was, dir) in exits {
             let (dx, dy) = match e.edge {
                 1 => (-1, 0),
                 2 => (1, 0),
@@ -1535,17 +1665,19 @@ impl World {
             if let Some(BSlot::Ready(n)) = self.builds.get_mut(&nid) {
                 let up = n.center.normalize().as_vec3();
                 let was_n = ((from_center - n.center).as_vec3()) + was;
-                if let Some(c) = cars::enter(&n.net, car.clone().unwrap(), e.key, up, was_n) {
+                if let Some(c) = cars::enter(&n.net, car.clone().unwrap(), e.key, up, was_n, dir) {
                     n.cars.push(c);
                     car = None;
                 }
             }
-            // Nowhere to go (next tile not loaded, or the road ends at the border): start afresh.
+            // Nowhere to go (next tile not loaded, or the road ends at the
+            // border): it goes in, and comes back unseen somewhere else.
             if let (Some(mut c), Some(BSlot::Ready(b))) = (car, self.builds.get_mut(&from)) {
                 cars::respawn(&b.net, &mut c, tick ^ (e.key as u32));
                 b.cars.push(c);
             }
         }
+        sounds
     }
 
     /// Startle the crowd around a gunshot or explosion (planet frame). This is
@@ -1726,6 +1858,13 @@ impl World {
         });
         let alarms = std::mem::take(&mut self.crowd_alarms);
         let mut near_people = 0usize;
+        // Who is drawn changes only out of the camera's sight (as traffic).
+        let (cam, fr) = (self.view_cam.unwrap_or(focus), self.frustum.clone());
+        let warm = self.traffic_warm > 0.0;
+        let unseen = |pos: DVec3| {
+            let d = (pos - cam).length();
+            d > pedestrians::DRAW_FAR + 10.0 || (d > CROWD_FLIP_NEAR && fr.as_ref().is_some_and(|f| !f.sphere(pos - cam, 2.0)))
+        };
         for (id, slot) in self.builds.iter_mut() {
             let BSlot::Ready(b) = slot else { continue };
             let edge = ((b.center - focus).length() - b.radius).max(0.0);
@@ -1739,6 +1878,13 @@ impl World {
                     let mut list = pedestrians::spawn(&b.net, seed);
                     let keep = (list.len() as f32 * b.district.crowd_scale()).round() as usize;
                     list.truncate(keep.min(pedestrians::MAX_PER_TILE));
+                    // (they arrive with the tile, so the first choice is free)
+                    let activity = pedestrians::activity(hour, b.district);
+                    let up = b.center.normalize().as_vec3();
+                    for p in &mut list {
+                        let near = pedestrians::pose(&b.net, p, up).is_some_and(|q| (b.center + q.pos.as_dvec3() - focus).length() < CROWD_THIN_NEAR);
+                        p.shown = p.rank <= activity || near;
+                    }
                     b.peds = Some(list);
                 } else {
                     continue;
@@ -1764,10 +1910,23 @@ impl World {
             let focus_local = (focus - b.center).as_vec3();
             let activity = pedestrians::activity(hour, b.district);
             let step_events = pedestrians::step(&b.net, peds, dt, up, &b.cars, &b.parked, local_player, &local_alarms, self.tick ^ id.x ^ (id.y << 7), focus_local);
+            // The time of day thins the crowd beyond arm's reach of the
+            // player (not of the camera, which swings round them), with a
+            // margin so someone on the line does not flick back and forth.
+            let free = warm || b.shown < 1.0;
+            for p in peds.iter_mut() {
+                let Some(q) = pedestrians::pose(&b.net, p, up) else { continue };
+                let pos = b.center + q.pos.as_dvec3();
+                let d = (pos - focus).length();
+                let want = p.rank <= activity || d < if p.shown { CROWD_THIN_FAR } else { CROWD_THIN_NEAR };
+                if want != p.shown && (free || unseen(pos)) {
+                    p.shown = want;
+                }
+            }
             near_people += peds
                 .iter()
                 .filter(|p| {
-                    if p.state == pedestrians::State::Dead || p.rank > activity {
+                    if p.state == pedestrians::State::Dead || !p.shown {
                         return false;
                     }
                     pedestrians::pose(&b.net, p, up).is_some_and(|q| (b.center + q.pos.as_dvec3() - focus).length() < 60.0)
@@ -1805,7 +1964,7 @@ impl World {
     /// Instances for the crowd: the player's 16-piece avatar rig close up, a
     /// single far body out to `DRAW_FAR`, and nothing beyond. The time of day
     /// thins only the far crowd; someone close enough to walk into stays.
-    pub fn pedestrian_instances(&self, cam: DVec3, hour: f32, out: &mut Vec<(u32, Inst)>) -> usize {
+    pub fn pedestrian_instances(&self, cam: DVec3, _hour: f32, out: &mut Vec<(u32, Inst)>) -> usize {
         let start = out.len();
         for id in &self.draw_b {
             let Some(BSlot::Ready(b)) = self.builds.get(id) else { continue };
@@ -1814,24 +1973,16 @@ impl World {
             if d > pedestrians::DRAW_FAR + b.radius {
                 continue;
             }
-            let activity = pedestrians::activity(hour, b.district);
             let up = b.center.normalize().as_vec3();
             for p in peds {
                 let Some(q) = pedestrians::pose(&b.net, p, up) else { continue };
                 let root = b.center + q.pos.as_dvec3();
                 let d2 = (root - cam).length_squared();
                 let d = d2.sqrt();
-                // How much of this body shows (0..1). A nearby body is always
-                // drawn, even at 3 a.m.: it is the one the player can bump
-                // into. Rank only thins the far crowd, and each body fades
-                // out over a few metres at a distance of its own, so the
-                // thinning never pops a whole street in at one radius; the
-                // crowd also fades out toward the draw distance.
-                let mut show = 1.0 - pedestrians::fade(pedestrians::DRAW_FAR - 35.0, pedestrians::DRAW_FAR, d);
-                if p.rank > activity {
-                    let at = 65.0 + 30.0 * crate::buildings::hash(p.seed, 77) as f64;
-                    show *= 1.0 - pedestrians::fade(at - 12.0, at, d);
-                }
+                // The time of day thins the far crowd (`Ped::shown`, chosen out
+                // of view in `update_crowds`); a nearby body is always drawn.
+                // Toward the draw distance a body fades out.
+                let show = if p.shown { 1.0 - pedestrians::fade(pedestrians::DRAW_FAR - 35.0, pedestrians::DRAW_FAR, d) } else { 0.0 };
                 if show <= 0.003 {
                     continue;
                 }
@@ -1843,18 +1994,12 @@ impl World {
                 if cut > 0.003 {
                     let first = out.len();
                     {
-                        let mut rig = crate::avatar::pose(&crate::avatar::Motion { phase: q.phase, speed: q.speed, forward: q.speed, side: 0.0, time: self.frame as f64 / 60.0 + p.seed as f64, ..Default::default() });
-                        if q.lying > 0.0 {
-                            let rot = glam::Mat4::from_rotation_x(q.lying * std::f32::consts::FRAC_PI_2);
-                            for m in &mut rig.parts {
-                                *m = rot * *m;
-                            }
-                            let low = rig.mesh_low();
-                            let lift = glam::Mat4::from_translation(Vec3::Y * (0.02 - low));
-                            for m in &mut rig.parts {
-                                *m = lift * *m;
-                            }
-                        }
+                        // A struck body: thrown, tumbling, lying or getting
+                        // up, lifted by how high it flies.
+                        let (rig, root) = match q.struck {
+                            Some(k) => (crate::avatar::struck(&k), root + b.center.normalize() * q.lift as f64),
+                            None => (crate::avatar::pose(&crate::avatar::Motion { phase: q.phase, speed: q.speed, forward: q.speed, side: 0.0, time: self.frame as f64 / 60.0 + p.seed as f64, ..Default::default() }), root),
+                        };
                         crate::avatar::instances_scaled(cam, root, q.yaw, &rig, q.style, q.scale, out);
                     }
                     let code = pedestrians::screen_door(0.0, cut);
@@ -1864,7 +2009,7 @@ impl World {
                 }
                 if show - cut > 0.003 {
                     let first = out.len();
-                    pedestrians::far_instance(root, cam, q.yaw, q.style, q.scale, q.lying, out);
+                    pedestrians::far_instance(root + b.center.normalize() * q.lift as f64, cam, q.yaw, q.style, q.scale, q.lying, out);
                     let code = pedestrians::screen_door(cut, show);
                     for (_, inst) in &mut out[first..] {
                         inst.ext[0] = code;
@@ -1880,10 +2025,10 @@ impl World {
     /// moving ones that the 3D tiles hide (`photo_car_light`).
     ///
     /// This is also the traffic the physics treats as solid (see
-    /// [`World::traffic_bodies_near`]): the time-of-day share may thin out
-    /// only cars far from the camera, never one close enough to reach the
-    /// player, and Cars: Off draws and collides with none.
-    pub fn car_instances(&self, cam: DVec3, activity: f32, sun: f64, out: &mut Vec<(u32, Inst)>, lights: &mut Vec<crate::airfield::Light>) {
+    /// [`World::traffic_bodies_near`]): only the cars out on the road
+    /// (`Car::out`, chosen out of view by `update_traffic`), and Cars: Off
+    /// draws and collides with none.
+    pub fn car_instances(&self, cam: DVec3, sun: f64, out: &mut Vec<(u32, Inst)>, lights: &mut Vec<crate::airfield::Light>) {
         let fr = self.frustum.as_ref();
         let push = |pos: DVec3, fwd: glam::Vec3, up: glam::Vec3, model: u8, col: [f32; 3], out: &mut Vec<(u32, Inst)>| {
             let o = (pos - cam).as_vec3();
@@ -1898,8 +2043,6 @@ impl World {
         if share <= 0.0 {
             return;
         }
-        // Each car has its own rank: the settings keep the lower share of them.
-        let activity = activity * share;
         for id in &self.draw_b {
             let Some(BSlot::Ready(b)) = self.builds.get(id) else { continue };
             let d = (b.center - cam).length() - b.radius;
@@ -1910,21 +2053,15 @@ impl World {
             let mut streets = None;
             let up = b.center.normalize().as_vec3();
             for (i, c) in b.cars.iter().enumerate() {
-                if b.net.paths[c.path as usize].hidden {
+                // Only the cars out on the road are drawn (and solid): the
+                // time of day and the setting choose them, out of view.
+                if !c.out || b.net.paths[c.path as usize].hidden {
                     continue;
                 }
-                let (p, dir) = cars::pose(&b.net, c, up);
-                let pos = b.center + (p + c.shift).as_dvec3();
+                let (p, fwd) = cars::drawn(&b.net, c, up);
+                let pos = b.center + p.as_dvec3();
                 let d2 = (pos - cam).length_squared();
-                // A car close enough to reach the player is always drawn: the
-                // physics treats every car as solid, and a car that yields or
-                // blocks must be visible. The time-of-day share only thins the
-                // far traffic out of the view.
-                if c.rank > activity && d2 > CAR_NEAR_DRAW * CAR_NEAR_DRAW {
-                    continue;
-                }
                 if d2 < car_far * car_far {
-                    let fwd = if c.dir == glam::Vec3::ZERO { dir } else { c.dir };
                     push(pos, fwd, up, c.model, c.col, out);
                     if let Some(photo) = lit {
                         self.photo_car_light(photo, &mut streets, b, i, c, pos, fwd, cam, lights);
@@ -1987,7 +2124,12 @@ impl World {
                             self.uploads.push_back(Upload { id, data: Box::new(bd), gpu, part: 0, off: 0 });
                         }
                         Err(_) => {
-                            self.builds.remove(&id);
+                            // The `--carjack`/`--firefight` test tile is owned by
+                            // the smoke run: a building tile that failed on its
+                            // way in must not take the test car with it.
+                            if self.test_traffic != Some(id) {
+                                self.builds.remove(&id);
+                            }
                         }
                     }
                 }
@@ -2027,6 +2169,7 @@ impl World {
         self.draw_b.clear();
         self.in_view.clear();
         self.frustum = Some(fr.clone());
+        self.view_cam = Some(cam);
         let agl = calt - gh;
         if self.buildings_on && agl < 7000.0 && clat.abs() < 1.45 {
             let c = TileId::at(clat, clon, DATA_ZOOM);
@@ -2263,6 +2406,12 @@ impl World {
             let tall = (0..buildings::HCLASS.len()).find(|&c| main[c] > if c == 0 { 0 } else { main[c - 1] }).map_or(1.0, |c| buildings::HCLASS[c].1);
             let cars = cars::spawn(&bd.net, id.x.wrapping_mul(2246822519) ^ id.y.wrapping_mul(3266489917));
             let district = pedestrians::district(&bd.net);
+            // The `--carjack`/`--firefight` test tile is owned by the smoke
+            // run: a streamed tile that was already on its way when the test
+            // tile was put down must not replace it (and its test car).
+            if self.test_traffic == Some(id) {
+                continue;
+            }
             self.builds.insert(id, BSlot::Ready(Box::new(BTile { center: bd.center, radius: bd.radius, gpu: Some(gpu), footprints: bd.footprints, last_used: self.frame, net: bd.net, road_index: bd.road_index, cars, parked: bd.parked, peds: None, district, trees: bd.trees, tree_var: bd.tree_var, chunks: bd.chunks, under: bd.under, cells: bd.cells, near_idx: bd.near_idx, ax: bd.ax, ay: bd.ay, shown: 0.0, mid_t: 0.0, fine_t: 0.0, tall })));
         }
         bytes
@@ -2776,6 +2925,222 @@ impl World {
         let key = |d: &DetailDraw| Vec3::new(d.u[0], d.u[1], d.u[2]).length() - d.radius;
         details.sort_by(|a, b| key(a).total_cmp(&key(b)));
         (tiles, tess, details, near_inst)
+    }
+}
+
+/// The nearest point of a road's centreline to `rel` (tile-relative): the
+/// distance along it and how far off it is (m).
+fn nearest_on_path(p: &crate::roads::Path, rel: Vec3) -> (f32, f32) {
+    let mut best = (0.0f32, f32::INFINITY);
+    for k in 0..p.pts.len().saturating_sub(1) {
+        let (a, b) = (p.pts[k], p.pts[k + 1]);
+        let ab = b - a;
+        let len2 = ab.length_squared();
+        let t = if len2 > 1e-6 { ((rel - a).dot(ab) / len2).clamp(0.0, 1.0) } else { 0.0 };
+        let d = (a + ab * t - rel).length();
+        if d < best.1 {
+            best = (p.cum[k] + (p.cum[k + 1] - p.cum[k]) * t, d);
+        }
+    }
+    best
+}
+
+/// The way out of junction `node` that best heads along `to` (a unit
+/// direction), but for `skip`: the road, where on it, which way along it
+/// (+1 towards its end), and the direction it leaves in.
+fn best_exit(net: &RoadNet, node: u64, skip: u32, to: Vec3) -> Option<(u32, f32, f32, Vec3)> {
+    let mut best: Option<(f32, (u32, f32, f32, Vec3))> = None;
+    for l in net.nodes.get(&node)? {
+        if l.path == skip {
+            continue;
+        }
+        let Some(q) = net.paths.get(l.path as usize) else { continue };
+        if q.hidden {
+            continue;
+        }
+        let (s, signs): (f32, &[f32]) = match l.end {
+            0 => (0.0, &[1.0]),
+            1 => (q.len, &[-1.0]),
+            _ => (l.at, &[1.0, -1.0]),
+        };
+        for &sign in signs {
+            let dir = q.sample(s).1 * sign;
+            let score = dir.dot(to);
+            if best.is_none_or(|(b, _)| score > b) {
+                best = Some((score, (l.path, s, sign, dir)));
+            }
+        }
+    }
+    best.map(|(_, x)| x)
+}
+
+/// The police's use of the road network: the same detail tiles, roads and
+/// road index the traffic and the player's car use.
+impl World {
+    /// The road under or beside `p` within `reach` m (tunnels left out): its
+    /// tile, the path and the distance along it.
+    fn road_near(&self, p: DVec3, reach: f32) -> Option<(TileId, u32, f32)> {
+        if !p.is_finite() {
+            return None;
+        }
+        let (lat, lon, alt) = geo::pos_to_lla(p);
+        let id = TileId::at(lat, lon, DATA_ZOOM);
+        let Some(BSlot::Ready(b)) = self.builds.get(&id) else { return None };
+        let (u, v) = id.frac(lat, lon);
+        let ext = b.road_index.ext();
+        if let Some(h) = b.road_index.query_for_body(&b.net, [(u * ext as f64) as f32, (v * ext as f64) as f32], alt) {
+            if b.net.paths.get(h.path as usize).is_some_and(|q| !q.hidden && !h.sidewalk) {
+                return Some((id, h.path, h.s));
+            }
+        }
+        let rel = (p - b.center).as_vec3();
+        let mut best: Option<(f32, u32, f32)> = None;
+        for (i, q) in b.net.paths.iter().enumerate() {
+            if q.hidden || q.pts.is_empty() || (q.pts[0] - rel).length() > q.len + reach + q.drive_half {
+                continue;
+            }
+            let (s, d) = nearest_on_path(q, rel);
+            let off = (d - q.drive_half).max(0.0);
+            if off < reach && best.is_none_or(|(bd, _, _)| off < bd) {
+                best = Some((off, i as u32, s));
+            }
+        }
+        best.map(|(_, i, s)| (id, i, s))
+    }
+
+    /// A point `look` m ahead along the roads from `pos`, moving along `fwd`,
+    /// that leads towards `target`: at each junction ahead the way that heads
+    /// most nearly at the target is taken. Police drive the middle of their
+    /// side of a two-way road. None off the road network.
+    pub fn road_guide(&self, pos: DVec3, fwd: DVec3, target: DVec3, look: f64) -> Option<DVec3> {
+        let (id, start, s0) = self.road_near(pos, 25.0)?;
+        let Some(BSlot::Ready(b)) = self.builds.get(&id) else { return None };
+        let net = &b.net;
+        let up = b.center.normalize().as_vec3();
+        let goal = (target - b.center).as_vec3();
+        let fwd = fwd.as_vec3();
+        let point = |q: &crate::roads::Path, s: f32, sign: f32| {
+            let (p, t) = q.sample(s.clamp(0.0, q.len));
+            let right = (t * sign).cross(up).normalize_or_zero();
+            let side = if q.oneway { 0.0 } else if net.left { -1.0 } else { 1.0 };
+            b.center + (p + right * (q.drive_half * 0.3 * side)).as_dvec3()
+        };
+        let (mut cur, mut s) = (start, s0);
+        let q = net.paths.get(cur as usize)?;
+        let (p0, t0) = q.sample(s);
+        let to = (goal - p0).normalize_or_zero();
+        let score = |d: Vec3| d.dot(to) + 0.6 * d.dot(fwd);
+        let mut sign = if score(t0) >= score(-t0) { 1.0 } else { -1.0 };
+        let mut left = look as f32;
+        for _ in 0..6 {
+            let q = net.paths.get(cur as usize)?;
+            // A side road joining ahead that heads more nearly at the target.
+            let ahead = |j: f32| (j - s) * sign;
+            let mut joins: Vec<(f32, u64)> = q.junctions.iter().copied().filter(|&(j, _)| ahead(j) > 2.0 && ahead(j) < left).collect();
+            joins.sort_by(|a, b| ahead(a.0).total_cmp(&ahead(b.0)));
+            let mut turned = false;
+            for (j, node) in joins {
+                let (np, nt) = q.sample(j);
+                let to = (goal - np).normalize_or_zero();
+                if let Some((path, at, sg, dir)) = best_exit(net, node, cur, to) {
+                    if dir.dot(to) > (nt * sign).dot(to) + 0.3 {
+                        left -= ahead(j);
+                        (cur, s, sign) = (path, at, sg);
+                        turned = true;
+                        break;
+                    }
+                }
+            }
+            if turned {
+                continue;
+            }
+            let end = s + sign * left;
+            if (0.0..=q.len).contains(&end) {
+                return Some(point(q, end, sign));
+            }
+            // On to the end of this road and the way on from there.
+            let (e, k) = if sign > 0.0 { (q.len, 1) } else { (0.0, 0) };
+            left -= (e - s).abs();
+            let (np, nt) = q.sample(e);
+            let to = (goal - np).normalize_or_zero();
+            match best_exit(net, q.nodes[k], cur, to) {
+                Some((path, at, sg, _)) => (cur, s, sign) = (path, at, sg),
+                None => {
+                    // A tile's edge: straight on into the next; a dead end: stop there.
+                    let carry = if q.edge[k] != 0 { left.max(0.0) } else { 0.0 };
+                    return Some(b.center + (np + nt * sign * carry).as_dvec3());
+                }
+            }
+        }
+        let q = net.paths.get(cur as usize)?;
+        Some(point(q, s, sign))
+    }
+
+    /// A place on a road between `min` and `max` m from `centre` to bring a
+    /// police car in, facing towards the centre: picked among the ready
+    /// tiles' roads by `pick` (0..1).
+    pub fn road_spawn(&self, centre: DVec3, min: f64, max: f64, pick: f64) -> Option<(DVec3, f64)> {
+        if !centre.is_finite() {
+            return None;
+        }
+        let (lat, lon, _) = geo::pos_to_lla(centre);
+        let c = TileId::at(lat, lon, DATA_ZOOM);
+        let size = 1i64 << DATA_ZOOM;
+        let mut spots = Vec::new();
+        for dy in -1..=1i64 {
+            for dx in -1..=1i64 {
+                let (x, y) = ((c.x as i64 + dx).rem_euclid(size), c.y as i64 + dy);
+                if y < 0 || y >= size {
+                    continue;
+                }
+                let Some(BSlot::Ready(b)) = self.builds.get(&TileId::new(DATA_ZOOM, x as u32, y as u32)) else { continue };
+                if (b.center - centre).length() > max + b.radius {
+                    continue;
+                }
+                for q in &b.net.paths {
+                    if q.hidden || q.bridge || q.len < 12.0 {
+                        continue;
+                    }
+                    let mut s = 6.0;
+                    while s < q.len - 6.0 {
+                        let (p, t) = q.sample(s);
+                        let pos = b.center + p.as_dvec3();
+                        let d = (pos - centre).length();
+                        if d >= min && d <= max {
+                            let toward = if (centre - pos).dot(t.as_dvec3()) >= 0.0 { t } else { -t };
+                            spots.push((pos, bearing_of(pos, toward)));
+                        }
+                        s += 24.0;
+                    }
+                }
+            }
+        }
+        if spots.is_empty() {
+            return None;
+        }
+        let i = ((pick.clamp(0.0, 0.999_999)) * spots.len() as f64) as usize;
+        Some(spots[i.min(spots.len() - 1)])
+    }
+
+    /// The pavement nearest `p` within `reach` m: the middle of the
+    /// sidewalk band, or the verge of a road without one, on the side `p` is
+    /// on. For things put down beside the street.
+    pub fn kerb_spot(&self, p: DVec3, reach: f32) -> Option<DVec3> {
+        let (id, path, s) = self.road_near(p, reach)?;
+        let Some(BSlot::Ready(b)) = self.builds.get(&id) else { return None };
+        let q = b.net.paths.get(path as usize)?;
+        let up = b.center.normalize().as_vec3();
+        let (c, t) = q.sample(s);
+        let right = t.cross(up).normalize_or_zero();
+        let side = if ((p - b.center).as_vec3() - c).dot(right) >= 0.0 { 1.0 } else { -1.0 };
+        let off = q.drive_half + if q.walk { crate::roads::SIDEWALK_W * 0.5 } else { 1.2 };
+        Some(b.center + (c + right * off * side).as_dvec3())
+    }
+}
+
+impl crate::police::PoliceWorld for World {
+    fn road_guide(&self, pos: DVec3, fwd: DVec3, target: DVec3, look: f64) -> Option<DVec3> {
+        World::road_guide(self, pos, fwd, target, look)
     }
 }
 
@@ -3439,7 +3804,7 @@ mod tests {
     fn run_traffic(w: &mut World, secs: f64, player: Option<PlayerPresence>) {
         let n = (secs * 60.0).round() as usize;
         for _ in 0..n {
-            w.update_traffic(1.0 / 60.0, origin(), player);
+            w.update_traffic(1.0 / 60.0, origin(), player, 1.0);
         }
     }
 
@@ -3489,6 +3854,80 @@ mod tests {
         assert!(test_car(&w).v < 0.2, "still holding through the short hold");
         run_traffic(&mut w, 5.0, None);
         assert!(test_car(&w).v > 5.5, "back to normal speed: {:.2}", test_car(&w).v);
+    }
+
+    #[test]
+    fn the_night_thins_the_crowd_only_where_nobody_is_looking() {
+        let mut w = traffic_world(0.0);
+        let id = w.test_traffic.unwrap();
+        {
+            let Some(BSlot::Ready(b)) = w.builds.get_mut(&id) else { panic!() };
+            let tup = b.center.normalize().as_vec3();
+            let mut peds: Vec<_> = (0..12)
+                .filter_map(|k| {
+                    let s = 30.0 + k as f32 * 6.0;
+                    let (c, d) = b.net.paths[0].sample(s);
+                    pedestrians::escapee(&b.net, 0, s, c + d.cross(tup).normalize() * 2.0, c - d * 10.0, k + 1, tup)
+                })
+                .collect();
+            assert!(!peds.is_empty(), "a crowd on the test road");
+            for p in &mut peds {
+                // Everyone ranked out at 3 a.m., but drawn now.
+                p.rank = 0.99;
+                p.shown = true;
+            }
+            b.peds = Some(peds);
+        }
+        let up = origin().normalize();
+        let focus = origin() + up.cross(east()) * 150.0;
+        let shown = |w: &World| {
+            let Some(BSlot::Ready(b)) = w.builds.get(&id) else { panic!() };
+            b.peds.as_ref().unwrap().iter().filter(|p| p.shown).count()
+        };
+        let all = shown(&w);
+        // The camera is right there and sees them: nobody blinks out.
+        w.view_cam = Some(focus);
+        for _ in 0..30 {
+            w.update_crowds(1.0 / 30.0, focus, 3.0, None);
+        }
+        assert_eq!(shown(&w), all, "nobody vanished in plain view");
+        // Once the camera is far off, the night takes them in.
+        w.view_cam = Some(focus + up.cross(east()) * 2000.0);
+        w.update_crowds(1.0 / 30.0, focus, 3.0, None);
+        assert_eq!(shown(&w), 0, "thinned out of sight");
+    }
+
+    #[test]
+    fn a_car_under_fire_stops_for_good_and_its_driver_runs() {
+        let mut w = traffic_world(9.0);
+        place_car(&mut w, -20.0);
+        let id = w.test_traffic.unwrap();
+        if let Some(BSlot::Ready(b)) = w.builds.get_mut(&id) {
+            b.peds = Some(Vec::new());
+        }
+        let mut bodies = Vec::new();
+        w.traffic_bodies_near(origin(), 60.0, &mut bodies);
+        let body = bodies.into_iter().find(|b| b.kind == TrafficKind::Moving).expect("the test car");
+        // Shot at from behind and to its left.
+        let shooter = body.pos - east() * 30.0 + body.pos.normalize().cross(east()) * 8.0;
+        let door = w.traffic_driver_flees(&body, shooter).expect("the driver gets out");
+        assert!((door - body.pos).length() < 2.5, "at the car's side: {:.2} m", (door - body.pos).length());
+        assert!(w.traffic_driver_flees(&body, shooter).is_none(), "only once per car");
+        {
+            let Some(BSlot::Ready(b)) = w.builds.get(&id) else { panic!() };
+            let peds = b.peds.as_ref().unwrap();
+            assert_eq!(peds.len(), 1, "one person ran");
+            assert_eq!(peds[0].state, pedestrians::State::Flee);
+            let at = b.center + pedestrians::pose(&b.net, &peds[0], b.center.normalize().as_vec3()).unwrap().pos.as_dvec3();
+            assert!((at - door).length() < 0.3, "from the door: {:.2} m", (at - door).length());
+        }
+        run_traffic(&mut w, 6.0, None);
+        assert!(test_car(&w).v < 0.1, "the abandoned car stopped: {:.2}", test_car(&w).v);
+        run_traffic(&mut w, 10.0, None);
+        assert!(test_car(&w).v < 0.1 && test_car(&w).abandoned, "and stays where it stopped");
+        // Parked cars have nobody in them.
+        let parked = TrafficBody { kind: TrafficKind::Parked, ..body };
+        assert!(w.traffic_driver_flees(&parked, shooter).is_none());
     }
 
     #[test]
@@ -3624,26 +4063,63 @@ mod tests {
     }
 
     #[test]
-    fn a_close_moving_car_is_drawn_even_when_the_traffic_share_is_low() {
-        // Late at night only a share of the moving cars is drawn by rank, but
-        // every one of them is solid and yields to the player. A car close
-        // enough to reach the player must therefore stay visible, or it is an
-        // invisible obstacle: the user drives up to a car that is not drawn
-        // and is stopped by it.
-        let mut w = traffic_world(5.0);
+    fn cars_come_out_and_go_in_only_out_of_sight() {
+        // Late at night only a share of the cars is out on the road, chosen by
+        // rank. A car that is out and near the camera stays out (drawn and
+        // solid) when the share drops, and one that is not out never appears
+        // in view: both change only where the camera cannot see it happen.
+        let mut w = traffic_world(0.0);
         let id = w.test_traffic.expect("test tile");
-        let Some(BSlot::Ready(b)) = w.builds.get_mut(&id) else { panic!("test tile ready") };
-        b.cars[0].rank = 0.99;
         w.draw_b.push(id);
         // Keep the far-draw limit out of the test's way.
         w.cars = (1.0, 10_000.0, 10_000.0);
-        let mut out = Vec::new();
-        let mut lights = Vec::new();
-        w.car_instances(origin(), 0.1, 1.0, &mut out, &mut lights);
-        assert_eq!(out.len(), 1, "the car next to the player is drawn");
-        out.clear();
-        w.car_instances(origin() + east() * 800.0, 0.1, 1.0, &mut out, &mut lights);
-        assert!(out.is_empty(), "an 800 m car is still thinned out by rank");
+        let set = |w: &mut World, f: &dyn Fn(&mut Car)| {
+            let Some(BSlot::Ready(b)) = w.builds.get_mut(&id) else { panic!("test tile ready") };
+            b.shown = 1.0;
+            f(&mut b.cars[0]);
+        };
+        let drawn = |w: &World| {
+            let (mut out, mut lights) = (Vec::new(), Vec::new());
+            w.car_instances(origin(), 1.0, &mut out, &mut lights);
+            let mut bodies = Vec::new();
+            w.traffic_bodies_near(origin(), 100.0, &mut bodies);
+            assert_eq!(out.len(), bodies.len(), "what is drawn is what is solid");
+            out.len()
+        };
+        let step = |w: &mut World, activity: f32, secs: f64| {
+            for _ in 0..(secs * 60.0) as usize {
+                w.update_traffic(1.0 / 60.0, origin(), None, activity);
+            }
+        };
+        // Past the warm-up after the first step, with the camera on the car.
+        step(&mut w, 1.0, 4.0);
+        w.view_cam = Some(origin());
+        set(&mut w, &|c| c.rank = 0.99);
+        assert_eq!(drawn(&w), 1);
+        step(&mut w, 0.1, 1.0);
+        assert_eq!(drawn(&w), 1, "the car next to the camera stays out");
+        // The camera goes far off: now the car may go in.
+        w.view_cam = Some(origin() + east() * 800.0);
+        step(&mut w, 0.1, 0.1);
+        w.view_cam = Some(origin());
+        assert_eq!(drawn(&w), 0, "it went in where nobody saw");
+        // A car that is in and ranked out does not appear in front of the
+        // camera, but does once the camera is away.
+        set(&mut w, &|c| c.rank = 0.0);
+        step(&mut w, 1.0, 1.0);
+        assert_eq!(drawn(&w), 0, "no car pops into view");
+        w.view_cam = Some(origin() + east() * 800.0);
+        step(&mut w, 1.0, 0.1);
+        w.view_cam = Some(origin());
+        assert_eq!(drawn(&w), 1, "it came out unseen");
+        // The cars setting going off and back on (the quality scaler can do
+        // this) does not leave the car in front of the camera hidden.
+        w.cars.0 = 0.0;
+        step(&mut w, 1.0, 0.5);
+        assert_eq!(drawn(&w), 0, "nothing is drawn with cars off");
+        w.cars.0 = 1.0;
+        step(&mut w, 1.0, 0.1);
+        assert_eq!(drawn(&w), 1, "the car is back when they come back on");
     }
 
     #[test]

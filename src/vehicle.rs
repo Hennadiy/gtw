@@ -141,6 +141,10 @@ pub fn tuning(model: u8) -> Tuning {
 /// How fast the steering goes out towards full lock, and back (per second).
 const STEER_RATE: f64 = 6.5;
 const STEER_RETURN: f64 = 10.0;
+/// The same, and the brakes, without the arcade handling ([`Vehicle::arcade`]).
+const PLAIN_STEER_RATE: f64 = 5.0;
+const PLAIN_STEER_RETURN: f64 = 9.0;
+const PLAIN_BRAKE_SHARE: f64 = 0.85;
 /// Arcade launch: extra engine pull off the line, fading out by the top
 /// speed so the tuned top speeds stay where they are.
 const ARCADE_LAUNCH: f64 = 0.8;
@@ -301,6 +305,8 @@ pub struct Vehicle {
     pub steer: f64,
     pub grounded: bool,
     pub water: bool,
+    /// Seconds the car has been in the water: it fills and goes down.
+    pub sunk: f64,
     /// Wheel rotation (radians).
     pub wheel_spin: f64,
     pub roll: f32,
@@ -312,6 +318,11 @@ pub struct Vehicle {
     pub handbrake: bool,
     /// Distance driven this life (m).
     pub distance: f64,
+    /// A patrol car (the police's, or one the player took from them): drawn
+    /// with the light bar, and its horn switches the siren.
+    pub police: bool,
+    /// The siren and the light bar are going (a police car only).
+    pub siren: bool,
     /// Collision box (half width, half length) and drawn size (m).
     extent: [f64; 2],
     length: f64,
@@ -329,6 +340,10 @@ pub struct Vehicle {
     yaw_rate: f64,
     /// 0 with the rear tyres gripping, 1 in a full handbrake slide.
     slide: f64,
+    /// The player's arcade handling. The police drive without it: their
+    /// chase, and how they notice a car that is getting nowhere, are tuned
+    /// on the plain handling. A car the player gets into has it.
+    pub arcade: bool,
 }
 
 impl Vehicle {
@@ -341,7 +356,7 @@ impl Vehicle {
         let yaw = if yaw.is_finite() { yaw } else { 0.0 };
         let cda = drag_area(&tuning);
         let g = cars::player_geom(model);
-        Self { model, colour, pos, vel: DVec3::ZERO, yaw, gear: 1, damage: VehicleDamage::intact(), steer: 0.0, grounded: false, water: false, wheel_spin: 0.0, roll: 0.0, pitch: 0.0, rpm: 0.0, load: 0.0, brake: 0.0, handbrake: false, distance: 0.0, extent: g.half, length: CAR_LEN[model as usize] as f64, width_m: g.half[0] * 2.0, tuning, cda, spawn_grace: 1.0, traffic_cool: 0.0, yaw_rate: 0.0, slide: 0.0 }
+        Self { model, colour, pos, vel: DVec3::ZERO, yaw, gear: 1, damage: VehicleDamage::intact(), steer: 0.0, grounded: false, water: false, wheel_spin: 0.0, roll: 0.0, pitch: 0.0, rpm: 0.0, load: 0.0, brake: 0.0, handbrake: false, distance: 0.0, police: false, siren: false, extent: g.half, length: CAR_LEN[model as usize] as f64, width_m: g.half[0] * 2.0, tuning, cda, spawn_grace: 1.0, traffic_cool: 0.0, sunk: 0.0, yaw_rate: 0.0, slide: 0.0, arcade: true }
     }
 
     /// Length and width for the collision box and the drawn meshes (m).
@@ -473,6 +488,7 @@ impl Vehicle {
             None => (self.pos.length() - geo::R, up, self.water, Surface::Grass),
         };
         self.water = water;
+        self.sunk = if water { self.sunk + h } else { 0.0 };
         if water {
             // A car in water is not buoyant: the engine drowns and it drags to a stop.
             self.damage.engine = 0.0;
@@ -497,7 +513,8 @@ impl Vehicle {
             // comes back to centre quicker than it goes out.
             let want = (c.steer.clamp(-1.0, 1.0) + self.damage.steer_pull as f64).clamp(-1.0, 1.0);
             let outward = want.abs() > self.steer.abs() && want * self.steer >= 0.0;
-            let rate = if outward { STEER_RATE } else { STEER_RETURN };
+            let (out, back) = if self.arcade { (STEER_RATE, STEER_RETURN) } else { (PLAIN_STEER_RATE, PLAIN_STEER_RETURN) };
+            let rate = if outward { out } else { back };
             let steer = self.steer + (want - self.steer).clamp(-rate * h, rate * h);
             self.steer = steer;
             let max_angle = 0.62 / (1.0 + v_long.abs() * 0.025);
@@ -510,20 +527,22 @@ impl Vehicle {
             // rotates past that further.
             // The rear lets go at once on the handbrake and finds its grip
             // again over a fraction of a second after it.
-            self.slide = if c.handbrake { 1.0 } else { (self.slide - SLIDE_RECOVER * h).max(0.0) };
+            self.slide = if c.handbrake { 1.0 } else if self.arcade { (self.slide - SLIDE_RECOVER * h).max(0.0) } else { 0.0 };
             // The cap is on the speed over the ground, not just the forward
             // part of it: in a slide the forward part falls as the body swings
             // round, and a cap on it alone would rise and wind the slide up
             // into a spin.
             let v_ground = (self.vel - up * self.vel.dot(up)).length();
-            let cap = mu * GRAVITY * ARCADE_TURN / v_ground.max(v_long.abs()).max(2.0);
-            let cap = cap + ((cap * 1.35).max(1.3) - cap) * self.slide;
+            let pace = if self.arcade { v_ground.max(v_long.abs()) } else { v_long.abs() };
+            let cap = mu * GRAVITY * ARCADE_TURN / pace.max(2.0);
+            let loose = if self.arcade { (cap * 1.35).max(1.3) } else { (cap * 1.6).max(0.9) };
+            let cap = cap + (loose - cap) * self.slide;
             yaw_rate = yaw_rate.clamp(-cap, cap);
             // The body follows the wheels with a little momentum: brisk while
             // the tyres grip, lazy in a slide (so a drift holds its angle and
             // opposite lock catches it).
             let follow = YAW_GRIP + (YAW_SLIDE - YAW_GRIP) * self.slide;
-            self.yaw_rate += (yaw_rate - self.yaw_rate) * (1.0 - (-follow * h).exp());
+            self.yaw_rate += (yaw_rate - self.yaw_rate) * if self.arcade { 1.0 - (-follow * h).exp() } else { 1.0 };
             if !self.yaw_rate.is_finite() {
                 self.yaw_rate = 0.0;
             }
@@ -541,7 +560,7 @@ impl Vehicle {
 
             // Engine, brakes and resistance.
             let share = self.tuning.drive.share();
-            let traction = mu * self.tuning.mass * GRAVITY * share * ARCADE_TRACTION;
+            let traction = mu * self.tuning.mass * GRAVITY * share * if self.arcade { ARCADE_TRACTION } else { 1.0 };
             let drive_gear = if self.gear < 0 { c.brake } else { c.throttle };
             let engine = if wrecked || water || self.damage.engine <= 0.0 { 0.0 } else { self.tuning.power * self.damage.engine as f64 };
             let mut force = 0.0;
@@ -553,12 +572,12 @@ impl Vehicle {
                 let curve = (torque_curve(rpm) / peak).clamp(0.45, 1.15);
                 // Arcade launch: a strong pull off the line that fades to
                 // nothing at the top speed.
-                let launch = 1.0 + ARCADE_LAUNCH * (1.0 - v_long.abs() / self.tuning.top.max(1.0)).clamp(0.0, 1.0);
+                let launch = 1.0 + if self.arcade { ARCADE_LAUNCH } else { 0.0 } * (1.0 - v_long.abs() / self.tuning.top.max(1.0)).clamp(0.0, 1.0);
                 let f = (engine * curve * launch / v_long.abs().max(2.0)).min(traction);
                 force = if self.gear < 0 { -f * drive_gear } else { f * drive_gear };
             }
             let brake_in = if self.gear < 0 { c.throttle } else { c.brake };
-            let brake_force = brake_in * mu * self.tuning.mass * GRAVITY * BRAKE_SHARE;
+            let brake_force = brake_in * mu * self.tuning.mass * GRAVITY * if self.arcade { BRAKE_SHARE } else { PLAIN_BRAKE_SHARE };
             let hand_force = if c.handbrake { mu * self.tuning.mass * GRAVITY * 0.18 } else { 0.0 };
             let rr = (surface.rolling() as f64 + self.damage.wheel_drag as f64) * self.tuning.mass * GRAVITY;
             let drag = 0.5 * RHO * self.cda * v_long * v_long;
@@ -1194,6 +1213,35 @@ mod tests {
         let s = drive(&mut v, &w, c, 60.0);
         let top = v.tuning.top;
         assert!((s.speed - top).abs() < top * 0.08, "top {:.1}, want {top:.1}", s.speed);
+    }
+
+    #[test]
+    fn only_the_arcade_handling_is_quicker() {
+        let time = |arcade: bool| {
+            let (mut v, w) = car(0, Surface::Asphalt);
+            v.arcade = arcade;
+            let (mut t, mut d) = (0.0, 0.0);
+            while v.speed() < 27.8 && t < 30.0 {
+                v.step(SUBSTEP, &VehicleControls { throttle: 1.0, ..Default::default() }, &w, &SurfaceWeather::default(), &[]);
+                t += SUBSTEP;
+            }
+            while v.speed() > 1.0 && d < 30.0 {
+                v.step(SUBSTEP, &VehicleControls { brake: 1.0, ..Default::default() }, &w, &SurfaceWeather::default(), &[]);
+                d += SUBSTEP;
+            }
+            (t, d)
+        };
+        let (player, plain) = (time(true), time(false));
+        println!("0-100 and 100-0 km/h: arcade {player:.1?} s, plain {plain:.1?} s");
+        assert!(player.0 < plain.0 && player.1 < plain.1, "arcade {player:?}, plain {plain:?}");
+        // Plain, the body turns with the wheels and grips the moment the
+        // handbrake is let go.
+        let (mut v, w) = car(0, Surface::Asphalt);
+        v.arcade = false;
+        v.vel = v.forward() * 15.0;
+        drive(&mut v, &w, VehicleControls { steer: 1.0, handbrake: true, ..Default::default() }, 0.5);
+        v.step(SUBSTEP, &VehicleControls::default(), &w, &SurfaceWeather::default(), &[]);
+        assert_eq!(v.slide, 0.0);
     }
 
     #[test]

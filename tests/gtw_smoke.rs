@@ -64,6 +64,7 @@ fn help_lists_the_ground_flags() {
     assert!(text.contains("--car-bailout SECONDS"), "usage names --car-bailout: {text}");
     assert!(text.contains("--crowd-check"), "usage names --crowd-check: {text}");
     assert!(text.contains("--firefight"), "usage names --firefight: {text}");
+    assert!(text.contains("--police"), "usage names --police: {text}");
     assert!(text.contains("--flat"), "usage names --flat: {text}");
     assert!(text.contains("--no-save"), "usage names --no-save: {text}");
     assert!(text.contains("gtw [--version]"), "usage names the GTW binary: {text}");
@@ -295,6 +296,48 @@ fn firefight_burns_a_car_and_fires_a_rocket_headless() {
     assert!(text.contains("car exploded"), "the burning car goes up: {text}");
     assert!(text.contains("rocket exploded"), "the rocket detonates: {text}");
     assert!(text.contains("the save carries the weapons"), "the weapons are in the save: {text}");
+    assert!(!text.to_lowercase().contains("panicked"), "no panic: {text}");
+}
+
+#[test]
+fn police_bust_fight_and_lose_them_headless() {
+    let _gpu = gpu_lock();
+    // On foot on flat ground, offline: a crime brings a car that pulls up
+    // and arrests the player; then shooting at the police raises the stars,
+    // an officer goes down and drops ammunition that the player picks up,
+    // a stopped police car is stolen (siren on) and left, and getting far
+    // away out of sight loses them.
+    let mut c = bin();
+    c.args([
+        "--headless",
+        "--flat",
+        "--start",
+        "foot",
+        "--police",
+        "--lat",
+        "-34.60",
+        "--lon",
+        "-58.45",
+        "--no-save",
+        "--mute",
+        "--offline",
+        "--weather",
+        "clear",
+        "--graphics",
+        "low",
+        "--render-scale",
+        "0.35",
+    ]);
+    let (ok, text) = run_with_limit(c, Duration::from_secs(400));
+    assert!(ok, "headless police run failed: {text}");
+    assert!(text.contains("a car is coming"), "a police car is sent: {text}");
+    assert!(text.contains("police [") && text.contains("]: busted"), "the player is arrested: {text}");
+    assert!(text.contains("officer down"), "an officer goes down: {text}");
+    assert!(text.contains("picked up"), "the dropped ammunition is picked up: {text}");
+    assert!(text.contains("stole a police car"), "a stopped police car is stolen: {text}");
+    assert!(text.contains("driving the police car, siren on"), "the horn switches its siren on: {text}");
+    assert!(text.contains("lost them"), "the police are lost: {text}");
+    assert!(text.contains("]: done"), "the script finishes: {text}");
     assert!(!text.to_lowercase().contains("panicked"), "no panic: {text}");
 }
 

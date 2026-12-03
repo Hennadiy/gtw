@@ -880,7 +880,8 @@ fn bridge_profile(ground: &[f32], cum: &[f32], before: f32, after: f32, za: f32,
 /// walked, the height of the landing, and what the walked pieces must clear
 /// (as [`piece_needs`], at distances from `start`). A landing that is still
 /// over water (a crossing cut where the map has no more deck) stands at deck
-/// height above it, the same from either side.
+/// height above it, the same from either side; one that a road on the ground
+/// carries on from (the sea, where roads are not lifted) meets that road.
 fn bridge_end(src: &crate::sources::Sources, cx: &Ctx, own_vt: &VecTile, own: &[Vec<[f32; 2]>], start: [f32; 2], skip: usize) -> (f32, f32, Vec<(f32, f32)>) {
     let ext = cx.ext;
     let um = cx.unit_m;
@@ -944,7 +945,8 @@ fn bridge_end(src: &crate::sources::Sources, cx: &Ctx, own_vt: &VecTile, own: &[
     let g = ground_in(tile, p).max(0.0);
     let here: &VecTile = vt.as_deref().unwrap_or(own_vt);
     let wet = here.water.iter().any(|(_, rings)| rings.iter().any(|r| r.len() >= 3 && point_in_ring(Vec2::from(p), r)));
-    (extra, if wet { g + WATER_DECK } else { g }, needs)
+    let carried_on = here.roads.iter().any(|r| r.brunnel == 0 && near_line(&r.pts, Vec2::from(p), 3.0));
+    (extra, if wet && !carried_on { g + WATER_DECK } else { g }, needs)
 }
 
 /// What meets at a road node: legs, the biggest road there, the widest half width.
@@ -2049,6 +2051,63 @@ mod tests {
         let z = bridge_profile(&[5.0; 5], &cum, 0.0, 40.0, 5.0, 5.0, 0.09, &needs);
         assert!(z[4] > 5.0 + WATER_DECK - RAMP_GRADE * 10.0 - 1e-3, "climbing to the deck over the water: {z:?}");
         assert!(z[4] > z[0], "{z:?}");
+    }
+
+    /// The paths `build` lays for a tile on flat ground at sea level, with
+    /// `water` rings (class 1 is the sea, 3 a river).
+    fn laid(roads: Vec<RoadLine>, water: Vec<(u8, Vec<[f32; 2]>)>) -> Vec<Path> {
+        let id = crate::geo::TileId::new(14, 0, 0);
+        let (lat, lon) = id.lat_lon(0.5, 0.5);
+        let elev = std::sync::Arc::new(ElevTile { h: vec![0.0; 128 * 128], n: 128, pad: 0 });
+        let cx = Ctx { id, ext: 1024.0, unit_m: 1.0, center: crate::geo::lla_to_pos(lat, lon, 0.0), elev: Some(elev), atlas: Vec::new(), lat: lat.to_degrees(), lon: lon.to_degrees(), region: crate::buildings::region(lat.to_degrees(), lon.to_degrees()) };
+        let src = crate::sources::Sources::new(crate::fetch::Fetcher::new(std::path::PathBuf::new(), true), String::new());
+        let mut vt = tile(roads);
+        vt.water = water.into_iter().map(|(class, ring)| (class, vec![ring])).collect();
+        build(&cx, &vt, &src, &mut Mesh::default(), &mut Vec::new(), &vec![0; RASTER * RASTER]).net.paths
+    }
+
+    /// The height of every path end at a tile point.
+    fn ends_at(paths: &[Path], p: [f32; 2]) -> Vec<f32> {
+        let at = |q: [f32; 2]| (q[0] - p[0]).abs() < 0.5 && (q[1] - p[1]).abs() < 0.5;
+        paths
+            .iter()
+            .flat_map(|w| {
+                let n = w.local.len() - 1;
+                [(w.local[0], w.alt[0]), (w.local[n], w.alt[n])]
+            })
+            .filter(|(q, _)| at(*q))
+            .map(|(_, z)| z)
+            .collect()
+    }
+
+    fn bridge_line(pts: Vec<[f32; 2]>, class: u8) -> RoadLine {
+        RoadLine { brunnel: 1, ..line(pts, class) }
+    }
+
+    #[test]
+    fn a_bridge_meets_the_road_it_lands_on_even_in_the_water() {
+        // The map's water often takes in the quay a bridge lands on, so its
+        // end is inside the sea, where a road is not lifted into a deck (or
+        // inside a river, where it is). Either way they meet at one height.
+        for class in [1u8, 3] {
+            let water = vec![(class, vec![[300.0, 300.0], [700.0, 300.0], [700.0, 700.0], [300.0, 700.0]])];
+            let paths = laid(
+                vec![line(vec![[100.0, 500.0], [250.0, 500.0]], RC_SECONDARY), bridge_line(vec![[250.0, 500.0], [600.0, 500.0]], RC_SECONDARY), line(vec![[600.0, 500.0], [900.0, 500.0]], RC_SECONDARY)],
+                water,
+            );
+            let z = ends_at(&paths, [600.0, 500.0]);
+            assert_eq!(z.len(), 2, "water class {class}: the bridge and the road after it meet: {z:?}");
+            assert!((z[0] - z[1]).abs() < 0.3, "water class {class}: a step of {:.2} m at the landing", (z[0] - z[1]).abs());
+        }
+    }
+
+    #[test]
+    fn a_built_overpass_clears_the_street_it_crosses() {
+        let paths = laid(vec![bridge_line(vec![[350.0, 500.0], [650.0, 500.0]], RC_SECONDARY), line(vec![[500.0, 300.0], [500.0, 700.0]], RC_MINOR)], Vec::new());
+        let deck = paths.iter().find(|p| p.bridge).expect("the deck");
+        let street = paths.iter().find(|p| !p.bridge).expect("the street");
+        let headroom = deck.height(150.0) - 1.0 - street.height(200.0);
+        assert!(headroom >= UNDER_ROAD_CLEAR - 0.3, "{headroom:.2} m between the street and the soffit");
     }
 
     #[test]

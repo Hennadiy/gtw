@@ -12,9 +12,13 @@
 //!
 //! Animation is the player's `avatar` rig (walk/run/idle), scaled per person;
 //! beyond `FAR_LOD` a single low-poly mesh is drawn instead, and beyond
-//! `DRAW_FAR` nothing is. Impacts knock a pedestrian back, play a hit pose and
-//! then either a down-and-up or a death pose (an equivalent of a ragdoll that
-//! stays inside this streamlined rig). The event queue feeds the HUD, audio,
+//! `DRAW_FAR` nothing is. A car that hits someone throws them: the body flies
+//! in a ballistic arc, turning head over heels, lands, tumbles and slides to a
+//! stop, and lies sprawled (`Tumble`, drawn by `avatar::struck`). A shot or a
+//! blast knocks them backwards off their feet the same way. The living then
+//! sit or push themselves up and walk back to the pavement; the dead stay
+//! where they came to rest. This is a scripted equivalent of a ragdoll inside
+//! the streamlined rig, not a physics body. The event queue feeds the HUD, audio,
 //! vehicle damage and the wanted/police hook.
 use crate::buildings::{hash, Parked};
 use crate::cars::{self, Car};
@@ -51,6 +55,17 @@ const HIT_TIME: f32 = 0.55;
 /// Seconds spent down before getting up, or before a corpse is removed (s).
 const DOWN_TIME: f32 = 2.6;
 pub const CORPSE_TIME: f32 = 22.0;
+/// Seconds it takes to get back up after lying down (s).
+const RISE_TIME: f32 = 1.5;
+/// How fast a body slides and rolls to a stop on the road (m/s²): asphalt
+/// against clothes, a friction coefficient of about 0.7.
+const SLIDE_DECEL: f32 = 6.8;
+/// Above this sliding speed a body still tumbles end over end (m/s).
+const TUMBLE_SPEED: f32 = 3.0;
+/// A thrown body never ends up farther than this from where it stood (m).
+const THROW_MAX: f32 = 30.0;
+/// Someone walking back to the pavement after a fall covers this (m/s).
+const RETURN_SPEED: f32 = 1.1;
 
 /// How many far pedestrian meshes [`far_meshes`] returns. They follow the
 /// avatar's parts in the instanced-solid library.
@@ -228,6 +243,112 @@ pub struct Ped {
     face: Option<f64>,
     /// A one-shot call already made while helping.
     called: bool,
+    /// Thrown, knocked down, or lying after a blow.
+    tumble: Option<Tumble>,
+    /// Drawn. The time of day thins the far crowd by `rank`, but the world
+    /// only lets someone appear or vanish where the camera cannot see it
+    /// happen (`World::update_crowds`), so nobody blinks in and out of view.
+    pub shown: bool,
+}
+
+/// A body after a blow: its flight, its tumble along the ground, and how it
+/// lies once still. Its ground position is the pedestrian's `push`.
+#[derive(Copy, Clone, Debug)]
+struct Tumble {
+    /// Height of the body's lowest point above the ground (m) and its rate.
+    h: f32,
+    vh: f32,
+    /// Velocity along the ground (tile frame, m/s).
+    vel: Vec3,
+    /// Head over heels and about the spine (rad), and their rates (rad/s);
+    /// see `avatar::Struck`.
+    spin: f32,
+    spin_v: f32,
+    roll: f32,
+    roll_v: f32,
+    /// Seconds since the blow, and seconds lying still.
+    t: f32,
+    rest: f32,
+}
+
+impl Tumble {
+    fn airborne(&self) -> bool {
+        self.h > 0.0 || self.vh > 0.0
+    }
+
+    /// Lying still: on the ground, stopped, and settled flat.
+    fn still(&self) -> bool {
+        self.rest > 0.15
+    }
+}
+
+/// The flat lying angle nearest a spin: on the back (-π/2) or front (π/2),
+/// give or take whole turns.
+fn lie_angle(spin: f32) -> f32 {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    FRAC_PI_2 + ((spin - FRAC_PI_2) / PI).round() * PI
+}
+
+/// An angle in -π..π.
+fn wrap(a: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    (a + PI).rem_euclid(TAU) - PI
+}
+
+/// Advance a body after a blow: a ballistic flight with a small bounce, then
+/// a slide that rolls it end over end while it is fast and lays it flat as
+/// it slows (critically damped onto the nearest lying angle).
+fn tumble_step(tb: &mut Tumble, push: &mut Vec3, dt: f32) {
+    use std::f32::consts::PI;
+    tb.t += dt;
+    if tb.airborne() {
+        tb.vh -= 9.81 * dt;
+        tb.h += tb.vh * dt;
+        *push += tb.vel * dt;
+        tb.vel *= (-0.15 * dt).exp();
+        tb.spin += tb.spin_v * dt;
+        tb.roll += tb.roll_v * dt;
+        if tb.h <= 0.0 {
+            tb.h = 0.0;
+            if tb.vh < -3.5 {
+                // A hard landing bounces once, low, and takes speed off.
+                tb.vh = -tb.vh * 0.22;
+                tb.vel *= 0.65;
+                tb.spin_v *= 0.6;
+                tb.roll_v *= 0.6;
+            } else {
+                tb.vh = 0.0;
+            }
+        }
+    } else {
+        let sp = tb.vel.length();
+        let dv = SLIDE_DECEL * dt;
+        tb.vel = if sp > dv { tb.vel * (1.0 - dv / sp) } else { Vec3::ZERO };
+        *push += tb.vel * dt;
+        let sp = tb.vel.length();
+        if sp > TUMBLE_SPEED {
+            // Rolling end over end, the way it was already turning.
+            let dir = if tb.spin_v.abs() > 0.1 { tb.spin_v.signum() } else { -1.0 };
+            tb.spin_v += (dir * sp / 0.55 - tb.spin_v) * (dt * 6.0).min(1.0);
+        } else {
+            let to = lie_angle(tb.spin);
+            tb.spin_v += ((to - tb.spin) * 49.0 - tb.spin_v * 14.0) * dt;
+        }
+        let to = (tb.roll / PI).round() * PI;
+        tb.roll_v += ((to - tb.roll) * 36.0 - tb.roll_v * 12.0) * dt;
+        tb.spin += tb.spin_v * dt;
+        tb.roll += tb.roll_v * dt;
+        let flat = (lie_angle(tb.spin) - tb.spin).abs() < 0.04 && tb.spin_v.abs() < 0.2 && tb.roll_v.abs() < 0.2;
+        if sp < 0.05 && flat {
+            tb.rest += dt;
+        } else {
+            tb.rest = 0.0;
+        }
+    }
+    if push.length() > THROW_MAX {
+        *push = push.normalize_or_zero() * THROW_MAX;
+        tb.vel = Vec3::ZERO;
+    }
 }
 
 /// Where a pedestrian's feet are and which way they face.
@@ -243,6 +364,11 @@ pub struct Pose {
     /// The gait phase and speed for the avatar rig.
     pub phase: f64,
     pub speed: f64,
+    /// How far the body is above the ground (m): thrown into the air.
+    pub lift: f32,
+    /// The shape of a body that has been struck, if it has (otherwise the
+    /// ordinary walk/run/idle rig).
+    pub struck: Option<crate::avatar::Struck>,
 }
 
 /// A road-side walking space: a sidewalk or a footpath. The weight is how
@@ -439,6 +565,8 @@ pub fn spawn(net: &RoadNet, tile_seed: u32) -> Vec<Ped> {
                 step_i: 0,
                 face: None,
                 called: false,
+                tumble: None,
+                shown: true,
             });
             if let Some(p) = out.last_mut() {
                 if idle == false && hash(gs, 18) < 0.2 {
@@ -449,6 +577,108 @@ pub fn spawn(net: &RoadNet, tile_seed: u32) -> Vec<Ped> {
     }
     out
 }
+/// A driver who jumps out of a traffic car that is being shot at. They
+/// start at the car's door (`door`, tile frame), on the pavement side of
+/// the car's road (`path`, at `s`) nearest to it, and flee along it away
+/// from `threat`. The shove back to their walking line is the same one a
+/// knocked-down walker uses, so they run diagonally from the door onto the
+/// pavement. `None` for a road the crowd cannot use.
+pub fn escapee(net: &RoadNet, path: u32, s: f32, door: Vec3, threat: Vec3, seed: u32, up: Vec3) -> Option<Ped> {
+    let p = net.paths.get(path as usize)?;
+    if p.len < 1.0 || !door.is_finite() || !threat.is_finite() || !s.is_finite() {
+        return None;
+    }
+    let s = s.clamp(0.0, p.len);
+    let (centre, raw) = p.sample(s);
+    let raw = raw.normalize_or_zero();
+    if raw == Vec3::ZERO {
+        return None;
+    }
+    // Away from whoever is shooting, along the road.
+    let fwd = (threat - door).dot(raw) <= 0.0;
+    let dir = if fwd { raw } else { -raw };
+    let right = dir.cross(up).normalize_or_zero();
+    let side: i8 = if (door - centre).dot(right) >= 0.0 { 1 } else { -1 };
+    let base = if p.walk { 0.0 } else { side as f32 * (p.drive_half + WALK_OFF) };
+    let gs = seed | 1;
+    let mut ped = Ped {
+        path,
+        walk: false,
+        s,
+        fwd,
+        side,
+        off: base,
+        state: State::Flee,
+        speed: FLEE_SPEED[0] + (FLEE_SPEED[1] - FLEE_SPEED[0]) * hash(gs, 9),
+        phase: 0.0,
+        seed: gs,
+        style: (hash(gs, 12) * crate::avatar::STYLES as f32) as u8,
+        scale: 0.90 + 0.17 * hash(gs, 13),
+        // Never thinned by the time of day: they were just seen getting out.
+        rank: 0.0,
+        health: 100.0,
+        cause: Cause::Unknown,
+        t: 0.0,
+        chatter: 0.5,
+        cross_cd: 6.0,
+        cross: None,
+        push: Vec3::ZERO,
+        push_v: Vec3::ZERO,
+        step_i: 0,
+        face: None,
+        called: false,
+        tumble: None,
+        shown: true,
+    };
+    let at = pose(net, &ped, up)?.pos;
+    ped.push = door - at;
+    ped.push -= up * ped.push.dot(up);
+    Some(ped)
+}
+
+/// Walk the other way along the same path, on the same pavement. The
+/// offset and side are measured to the right of the way someone walks, so
+/// both change sign with it; flipping only `fwd` would mirror them onto
+/// the far pavement in one frame.
+fn turn_round(p: &mut Ped) {
+    p.fwd = !p.fwd;
+    p.off = -p.off;
+    p.side = -p.side;
+    if let Some(c) = p.cross.as_mut() {
+        c.from = -c.from;
+        c.to = -c.to;
+    }
+}
+
+/// Put a walker who has just changed paths back where they were (`was`,
+/// tile frame): the lateral offset and pavement side come from the new
+/// path, and whatever is left along it goes into `push`, which they walk
+/// off as they go.
+fn settle_onto_path(net: &RoadNet, p: &mut Ped, was: Vec3, up: Vec3) {
+    let path = path_of(net, p);
+    let (centre, raw) = path.sample(p.s.clamp(0.0, path.len));
+    let dir = (if p.fwd { raw } else { -raw }).normalize_or_zero();
+    let right = dir.cross(up).normalize_or_zero();
+    if right == Vec3::ZERO || !was.is_finite() {
+        return;
+    }
+    let off = (was - p.push - centre).dot(right);
+    if !off.is_finite() {
+        return;
+    }
+    p.off = off;
+    if !p.walk && off.abs() > 0.5 {
+        p.side = if off > 0.0 { 1 } else { -1 };
+    }
+    if let Some(now) = pose(net, p, up).map(|q| q.pos) {
+        let rest = was - now;
+        let rest = rest - up * rest.dot(up);
+        if rest.is_finite() {
+            p.push += rest;
+        }
+    }
+}
+
 fn walk_offset(p: &Path) -> f32 {
     if p.walk {
         WALK_OFF
@@ -496,14 +726,64 @@ pub fn pose(net: &RoadNet, p: &Ped, up: Vec3) -> Option<Pose> {
     if !pos.is_finite() || !facing.is_finite() {
         return None;
     }
-    let yaw = p.face.filter(|_| p.state == State::Idle || p.state == State::Watch).unwrap_or_else(|| bearing(up, facing));
-    let lying = match p.state {
-        State::Dead => 1.0,
-        State::Down => 1.0,
-        State::Hit => (p.t / HIT_TIME).clamp(0.0, 1.0) * 0.55,
-        _ => 0.0,
-    };
-    Some(Pose { pos, yaw, scale: p.scale, style: p.style, lying, phase: p.phase, speed: if p.cross.is_some() { p.speed as f64 * 0.7 } else if p.state.moving() { p.speed as f64 } else { 0.0 } })
+    let faced = matches!(p.state, State::Idle | State::Watch) || p.tumble.is_some() || p.state == State::Hit;
+    let yaw = p.face.filter(|_| faced).unwrap_or_else(|| bearing(up, facing));
+    let struck = struck_shape(p);
+    // A rough share of lying, for the far body and the hit test.
+    let lying = struck.map_or(0.0, |k| k.spin.sin().abs() * (1.0 - k.stand));
+    let lift = p.tumble.map_or(0.0, |tb| tb.h);
+    Some(Pose { pos, yaw, scale: p.scale, style: p.style, lying, phase: p.phase, speed: if p.cross.is_some() { p.speed as f64 * 0.7 } else if p.state.moving() { p.speed as f64 } else { 0.0 }, lift, struck })
+}
+
+/// What a struck body looks like now: flying, tumbling, lying, getting up,
+/// or a stagger that does not go down.
+fn struck_shape(p: &Ped) -> Option<crate::avatar::Struck> {
+    use crate::avatar::Struck;
+    let mirror = p.seed & 1 == 1;
+    if let Some(tb) = p.tumble {
+        let air = if tb.airborne() { 1.0 } else { (tb.vel.length() / 4.0).clamp(0.0, 1.0) };
+        let mut k = Struck { spin: tb.spin, roll: tb.roll, air, t: tb.t, mirror, ..Default::default() };
+        if p.state == State::Down && p.t > DOWN_TIME {
+            // Getting up: unwind the roll, sit up from the back or push up
+            // from the front into a crouch, then stand.
+            let r = ((p.t - DOWN_TIME) / RISE_TIME).clamp(0.0, 1.0);
+            let lie = wrap(lie_angle(tb.spin));
+            let (p1, p2) = (smooth(0.0, 0.5, r), smooth(0.5, 1.0, r));
+            k.spin = mix(mix(lie, 0.5 * lie.signum(), p1), 0.0, p2);
+            k.roll = mix(wrap(tb.roll), 0.0, p1);
+            k.crouch = p1;
+            k.stand = p2;
+            k.air = 0.0;
+        }
+        return Some(k);
+    }
+    if p.state == State::Hit {
+        // A blow that does not knock them down: rocked back, arms out.
+        let k = (std::f32::consts::PI * (p.t / HIT_TIME).clamp(0.0, 1.0)).sin();
+        return Some(Struck { spin: -0.32 * k, air: 0.45 * k, stand: 1.0, t: p.t, mirror, ..Default::default() });
+    }
+    None
+}
+
+fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn mix(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// Where a person is if they are in the carriageway, where traffic must
+/// stop for them: crossing, or knocked down, lying or getting up in the
+/// road. Someone on the pavement is `None`, as is anyone lying on it (the
+/// cars look along their own lane anyway).
+pub fn in_the_road(net: &RoadNet, p: &Ped, up: Vec3) -> Option<Vec3> {
+    let fallen = p.tumble.is_some() || matches!(p.state, State::Hit | State::Down | State::Dead);
+    if p.cross.is_none() && !fallen && p.push.length_squared() < 1.0 {
+        return None;
+    }
+    pose(net, p, up).map(|q| q.pos)
 }
 
 /// The crossings on a road path: the kerb-to-kerb paint at the end of each
@@ -533,12 +813,12 @@ fn nearest_crossing(p: &Path, s: f32, reach: f32) -> Option<f32> {
 
 /// Is the zebra at `s` clear of moving traffic? Cars are approached from both
 /// sides, so the check is a radius around the crossing rather than a lane.
-/// `car_poses[i]` is `cars::pose` of `cars[i]`, worked out once per step.
+/// `car_poses[i]` is `cars::drawn` of `cars[i]`, worked out once per step.
 fn crossing_clear(path: &Path, s: f32, cars: &[Car], car_poses: &[(Vec3, Vec3)]) -> bool {
     let (c, _) = path.sample(s);
     let reach = path.drive_half + 7.0;
     for (car, &(pos, _)) in cars.iter().zip(car_poses) {
-        if car.v < 1.0 {
+        if car.v < 1.0 || !car.out {
             continue;
         }
         if (pos - c).length() < reach + cars::CAR_LEN[car.model as usize] * 0.5 {
@@ -586,15 +866,58 @@ fn emit_step(events: &mut Vec<Event>, pos: Vec3, focus: Vec3, budget: &mut u8) {
     events.push(Event::Footstep { pos });
 }
 
-fn hurt(ped: &mut Ped, amount: f32, cause: Cause, from: Vec3, by_player: bool, events: &mut Vec<Event>, pos: Vec3, speed: f32) {
+/// A blow: `amount` of health lost to `cause`, from `from` (tile frame).
+/// `strike` is the velocity of what hit them (a car's, tile frame), or zero
+/// for a shot or a blast, which push straight away from `from`.
+#[allow(clippy::too_many_arguments)]
+fn hurt(ped: &mut Ped, amount: f32, cause: Cause, from: Vec3, by_player: bool, events: &mut Vec<Event>, pos: Vec3, speed: f32, up: Vec3, strike: Vec3) {
     if ped.state == State::Dead || !amount.is_finite() || amount <= 0.0 {
         return;
     }
     ped.health = (ped.health - amount).max(0.0);
     ped.cause = cause;
-    let away = (pos - from).normalize_or_zero();
-    ped.push_v = away * (1.0 + speed * 0.10).min(4.0);
-    ped.face = Some(bearing(Vec3::Y, away));
+    let flat = |v: Vec3| v - up * v.dot(up);
+    let away = flat(pos - from).normalize_or_zero();
+    // Thrown by a car fast enough to sweep the legs away; knocked down by a
+    // shot or blast that leaves them badly hurt or dead; otherwise only
+    // rocked back.
+    let car = flat(strike);
+    let thrown = car.length() > 4.0;
+    let falls = thrown || ped.health <= 50.0;
+    if falls && ped.tumble.is_none_or(|tb| !tb.airborne()) {
+        let jitter = |k: u32| hash(ped.seed, k ^ 0x51) * 2.0 - 1.0;
+        let tb = if thrown {
+            // The bonnet sweeps the legs and the body is carried on at most
+            // of the car's speed, lifted a little and turning backwards over
+            // it; a glancing blow sends it off to the side.
+            let s = car.length();
+            let along = car / s;
+            let side = flat(away - along * away.dot(along)).normalize_or_zero();
+            ped.face = Some(bearing(up, -along));
+            Tumble {
+                h: 0.0,
+                vh: (0.2 * s + 0.6).min(6.5),
+                vel: along * (s * 0.82) + side * (s * 0.12) + away * 0.5,
+                spin: 0.0,
+                spin_v: -(s * 0.55).clamp(3.0, 10.0),
+                roll: 0.0,
+                roll_v: jitter(1) * s * 0.18,
+                t: 0.0,
+                rest: 0.0,
+            }
+        } else {
+            // A shot or a slow car: the legs go and the body falls back away
+            // from the blow.
+            let along = if car.length() > 0.5 { car.normalize() } else { away };
+            ped.face = Some(bearing(up, -along));
+            Tumble { h: 0.0, vh: 0.6, vel: along * (0.6 + car.length() * 0.5 + speed.min(30.0) * 0.03), spin: 0.0, spin_v: -3.4 - jitter(2).abs(), roll: 0.0, roll_v: jitter(3) * 1.5, t: 0.0, rest: 0.0 }
+        };
+        ped.tumble = Some(tb);
+        ped.push_v = Vec3::ZERO;
+    } else if !falls {
+        ped.push_v = away * (1.0 + speed * 0.10).min(4.0);
+        ped.face = Some(bearing(up, -away));
+    }
     if ped.health <= 0.0 {
         ped.state = State::Dead;
         ped.t = 0.0;
@@ -603,6 +926,23 @@ fn hurt(ped: &mut Ped, amount: f32, cause: Cause, from: Vec3, by_player: bool, e
         ped.state = State::Hit;
         ped.t = 0.0;
         events.push(Event::Impact { pos, cause, speed, by_player });
+    }
+}
+
+/// The end of the moment of a blow: a body that was knocked off its feet
+/// goes down once it lies still; a stagger is over after `HIT_TIME`.
+fn end_hit(p: &mut Ped) {
+    match p.tumble {
+        Some(tb) if tb.still() => {
+            p.state = State::Down;
+            p.t = 0.0;
+        }
+        Some(_) => {}
+        None if p.t >= HIT_TIME => {
+            p.state = if p.health <= 50.0 { State::Down } else { State::Walk };
+            p.t = 0.0;
+        }
+        None => {}
     }
 }
 
@@ -616,6 +956,19 @@ pub fn step(net: &RoadNet, peds: &mut Vec<Ped>, dt: f32, up: Vec3, cars: &[Car],
     }
     let dt = dt.clamp(0.0, 0.25);
     let mut budget = 10u8;
+    // Someone knocked down halfway across the road stays where they were:
+    // the crossing ends where the body is.
+    for p in peds.iter_mut() {
+        if p.tumble.is_some() {
+            if let Some(c) = p.cross.take() {
+                let path = path_of(net, p);
+                let base = walk_offset(path);
+                let t = c.t.clamp(0.0, 1.0);
+                let k = t * t * (3.0 - 2.0 * t);
+                p.off = c.from as f32 * base + (c.to as f32 - c.from as f32) * base * k;
+            }
+        }
+    }
     let mut poses: Vec<Option<Vec3>> = Vec::with_capacity(peds.len());
     for p in peds.iter() {
         poses.push(pose(net, p, up).map(|q| q.pos));
@@ -623,18 +976,29 @@ pub fn step(net: &RoadNet, peds: &mut Vec<Ped>, dt: f32, up: Vec3, cars: &[Car],
     let meta: Vec<(bool, u32, bool)> = peds.iter().map(|p| (p.state == State::Dead, p.seed, p.cross.is_some())).collect();
     // The cars do not move during this step, so every walker shares one pose
     // per car (worked out per walker, this was most of the crowd's frame time).
-    let car_poses: Vec<(Vec3, Vec3)> = cars.iter().map(|c| cars::pose(net, c, up)).collect();
+    let car_poses: Vec<(Vec3, Vec3)> = cars.iter().map(|c| cars::drawn(net, c, up)).collect();
     // Avoidance and movement. Neighbours are read from the previous pose: one
     // pass, no iteration order jitter.
     for (i, p) in peds.iter_mut().enumerate() {
         if p.state == State::Dead {
             p.t += dt;
-            if p.push_v != Vec3::ZERO || p.push != Vec3::ZERO {
+            if let Some(tb) = p.tumble.as_mut() {
+                if !tb.still() {
+                    tumble_step(tb, &mut p.push, dt);
+                }
+            } else if p.push_v != Vec3::ZERO || p.push != Vec3::ZERO {
                 cars::shove_step(&mut p.push, &mut p.push_v, dt);
             }
             continue;
         }
         p.t += dt;
+        // A body in the air or on the ground moves by its tumble; once it
+        // starts getting up it stays put.
+        if let Some(tb) = p.tumble.as_mut() {
+            if !(p.state == State::Down && p.t > DOWN_TIME) {
+                tumble_step(tb, &mut p.push, dt);
+            }
+        }
         p.cross_cd = (p.cross_cd - dt).max(0.0);
         p.chatter -= dt;
         if p.t > 30.0 {
@@ -688,7 +1052,7 @@ pub fn step(net: &RoadNet, peds: &mut Vec<Ped>, dt: f32, up: Vec3, cars: &[Car],
         // A speeding car close by: startle and run, rather than wait to be hit.
         if p.state == State::Walk || p.state == State::Run || p.state == State::Idle {
             for (car, &(cp, cd)) in cars.iter().zip(&car_poses) {
-                if car.v < 8.0 {
+                if car.v < 8.0 || !car.out {
                     continue;
                 }
                 let d = (cp - me).length();
@@ -708,16 +1072,16 @@ pub fn step(net: &RoadNet, peds: &mut Vec<Ped>, dt: f32, up: Vec3, cars: &[Car],
 
         // ---- state transitions
         match p.state {
-            State::Hit => {
-                if p.t >= HIT_TIME {
-                    p.state = if p.health <= 50.0 { State::Down } else { State::Walk };
-                    p.t = 0.0;
-                }
-            }
+            State::Hit => end_hit(p),
             State::Down => {
-                if p.t >= DOWN_TIME {
+                let up_again = if p.tumble.is_some() { DOWN_TIME + RISE_TIME } else { DOWN_TIME };
+                if p.t >= up_again {
                     p.state = if p.health <= 0.0 { State::Dead } else { State::Walk };
                     p.t = 0.0;
+                    if p.state == State::Walk {
+                        p.tumble = None;
+                        p.face = None;
+                    }
                 }
             }
             State::Idle => {
@@ -865,7 +1229,7 @@ pub fn step(net: &RoadNet, peds: &mut Vec<Ped>, dt: f32, up: Vec3, cars: &[Car],
                 let path_dir = dir * if p.fwd { 1.0 } else { -1.0 };
                 let toward = (a.pos - me).dot(path_dir);
                 if (p.state == State::Flee && toward > 0.0) || (p.state == State::Help && toward < 0.0) {
-                    p.fwd = !p.fwd;
+                    turn_round(p);
                 }
             }
         }
@@ -901,7 +1265,13 @@ pub fn step(net: &RoadNet, peds: &mut Vec<Ped>, dt: f32, up: Vec3, cars: &[Car],
                 p.cross_cd = 1.5;
             }
         }
-        if p.cross.is_none() {
+        if p.cross.is_none() && p.tumble.is_none() {
+            // Back on their feet after a fall or a shove, they walk back to
+            // their line on the pavement.
+            if p.state.moving() && p.push_v == Vec3::ZERO && p.push != Vec3::ZERO {
+                let back = p.push.clamp_length_max(RETURN_SPEED * dt);
+                p.push -= back;
+            }
             // Keep the walking line inside the sidewalk band, away from the
             // kerb and the wall, whatever the avoidance asked for.
             let base = if p.walk { 0.0 } else { p.side as f32 * (path.drive_half + band) };
@@ -972,6 +1342,7 @@ pub fn step(net: &RoadNet, peds: &mut Vec<Ped>, dt: f32, up: Vec3, cars: &[Car],
                 }
                 let total: f32 = opts.iter().map(|o| o.4).sum();
                 if total > 0.0 {
+                    let was = pose(net, p, up).map(|q| q.pos);
                     let mut pick = hash(p.seed, tick) * total;
                     for o in &opts {
                         if pick < o.4 {
@@ -984,9 +1355,17 @@ pub fn step(net: &RoadNet, peds: &mut Vec<Ped>, dt: f32, up: Vec3, cars: &[Car],
                         }
                         pick -= o.4;
                     }
+                    // Onto the new path from exactly where they stood: the
+                    // side and offset are measured against it, and what is
+                    // left along it is a shove they walk off. (Taking the
+                    // old offset over put a walker turning left on the far
+                    // corner of the junction in one frame.)
+                    if let Some(was) = was {
+                        settle_onto_path(net, p, was, up);
+                    }
                 } else {
                     // Dead end: turn around, staying on the same pavement.
-                    p.fwd = !p.fwd;
+                    turn_round(p);
                     p.s = p.s.clamp(0.0, path.len);
                     p.speed = 0.0;
                 }
@@ -1011,7 +1390,7 @@ pub fn step(net: &RoadNet, peds: &mut Vec<Ped>, dt: f32, up: Vec3, cars: &[Car],
         let p = &mut peds[i];
         // Hard separation: nobody walks through anyone else.
         for j in 0..now.len() {
-            if i == j || live[j].0 || live[j].1 || p.cross.is_some() {
+            if i == j || live[j].0 || live[j].1 || p.cross.is_some() || p.tumble.is_some() {
                 continue;
             }
             let Some(other) = now[j] else { continue };
@@ -1028,10 +1407,9 @@ pub fn step(net: &RoadNet, peds: &mut Vec<Ped>, dt: f32, up: Vec3, cars: &[Car],
         }
         // Moving traffic: a real hit knocks down, hurts and can kill.
         for (car, &(cp, cd)) in cars.iter().zip(&car_poses) {
-            if car.v < 1.0 {
+            if car.v < 1.0 || !car.out {
                 continue;
             }
-            let cp = cp + car.shift;
             let d = (cp - me).length();
             if d > 8.0 {
                 continue;
@@ -1042,7 +1420,7 @@ pub fn step(net: &RoadNet, peds: &mut Vec<Ped>, dt: f32, up: Vec3, cars: &[Car],
                 if speed > 2.5 {
                     let damage = ((speed - 2.5) * 13.0).min(140.0);
                     let cause = Cause::Vehicle;
-                    hurt(p, damage, cause, cp, false, &mut events, me, speed);
+                    hurt(p, damage, cause, cp, false, &mut events, me, speed, up, cd * speed);
                     emit_voice(&mut events, me, Voice::Scream, focus, &mut budget);
                     if damage > 25.0 {
                         events.push(Event::Witness { pos: me, cause, by_player: false });
@@ -1063,7 +1441,8 @@ pub fn step(net: &RoadNet, peds: &mut Vec<Ped>, dt: f32, up: Vec3, cars: &[Car],
                     let speed = pl.vel.length();
                     if speed > 2.0 {
                         let damage = ((speed - 2.0) * 16.0).min(160.0);
-                        hurt(p, damage, Cause::Vehicle, pl.pos, true, &mut events, me, speed);
+                        let strike = if pl.on_foot { Vec3::ZERO } else { pl.vel };
+                        hurt(p, damage, Cause::Vehicle, pl.pos, true, &mut events, me, speed, up, strike);
                         emit_voice(&mut events, me, Voice::Scream, focus, &mut budget);
                         events.push(Event::Witness { pos: me, cause: Cause::Vehicle, by_player: true });
                     } else {
@@ -1076,9 +1455,8 @@ pub fn step(net: &RoadNet, peds: &mut Vec<Ped>, dt: f32, up: Vec3, cars: &[Car],
         if p.push_v != Vec3::ZERO || p.push != Vec3::ZERO {
             cars::shove_step(&mut p.push, &mut p.push_v, dt);
         }
-        if p.state == State::Hit && p.t >= HIT_TIME {
-            p.state = if p.health <= 50.0 { State::Down } else { State::Walk };
-            p.t = 0.0;
+        if p.state == State::Hit {
+            end_hit(p);
         }
     }
     peds.retain(|p| !(p.state == State::Dead && p.t > CORPSE_TIME));
@@ -1112,7 +1490,7 @@ pub fn weapon_hit(net: &RoadNet, peds: &mut [Ped], pos: Vec3, dir: Vec3, radius:
     let (_, i) = best?;
     let me = pose(net, &peds[i], up)?.pos;
     let mut events = Vec::new();
-    hurt(&mut peds[i], power, Cause::Weapon, pos, true, &mut events, me, 20.0);
+    hurt(&mut peds[i], power, Cause::Weapon, pos, true, &mut events, me, 20.0, up, Vec3::ZERO);
     Some((me, peds[i].state == State::Dead))
 }
 
@@ -1154,7 +1532,7 @@ pub fn ray(net: &RoadNet, peds: &[Ped], from: Vec3, dir: Vec3, max: f32, up: Vec
 
 /// A ray (unit `dir`) against a capsule from `a` to `b` of radius `r`: the
 /// distance at which it enters, if it does.
-fn ray_capsule(o: Vec3, dir: Vec3, a: Vec3, b: Vec3, r: f32) -> Option<f32> {
+pub(crate) fn ray_capsule(o: Vec3, dir: Vec3, a: Vec3, b: Vec3, r: f32) -> Option<f32> {
     // Sample the ray finely around its closest approach to the segment: a
     // capsule is small, so a few refinement passes are exact to a millimetre.
     let ab = b - a;
@@ -1204,7 +1582,7 @@ fn ray_capsule(o: Vec3, dir: Vec3, a: Vec3, b: Vec3, r: f32) -> Option<f32> {
 /// Returns where the body is and whether the hit was fatal.
 pub fn shoot(net: &RoadNet, peds: &mut [Ped], i: usize, power: f32, from: Vec3, up: Vec3, events: &mut Vec<Event>) -> Option<(Vec3, bool)> {
     let me = pose(net, peds.get(i)?, up)?.pos;
-    hurt(&mut peds[i], power, Cause::Weapon, from, true, events, me, 6.0);
+    hurt(&mut peds[i], power, Cause::Weapon, from, true, events, me, 6.0, up, Vec3::ZERO);
     events.push(Event::Witness { pos: me, cause: Cause::Weapon, by_player: true });
     let mut budget = 2u8;
     emit_voice(events, me, Voice::Scream, me, &mut budget);
@@ -1231,7 +1609,7 @@ pub fn blast(net: &RoadNet, peds: &mut [Ped], centre: Vec3, radius: f32, by_play
             continue;
         }
         // (the blast throws harder than a car: speed feeds the shove)
-        hurt(p, amount, Cause::Weapon, centre, by_player, events, q.pos, 30.0);
+        hurt(p, amount, Cause::Weapon, centre, by_player, events, q.pos, 30.0, up, Vec3::ZERO);
         hurt_any = true;
         if p.state == State::Dead {
             killed += 1;
@@ -1530,6 +1908,8 @@ mod tests {
             step_i: 0,
             face: None,
             called: false,
+            tumble: None,
+            shown: true,
         }
     }
 
@@ -1679,6 +2059,103 @@ mod tests {
         assert!(ev.iter().any(|e| matches!(e, Event::Witness { by_player: false, .. })), "a witness report is missing");
     }
 
+    /// Run one person on their own for `secs`, with nothing else about.
+    fn alone(n: &RoadNet, peds: &mut Vec<Ped>, secs: f32, mut each: impl FnMut(&Ped)) {
+        for k in 0..(secs * 60.0) as u32 {
+            step(n, peds, 1.0 / 60.0, up(), &[], &[], None, &[], k, Vec3::ZERO);
+            if let Some(p) = peds.first() {
+                each(p);
+            }
+        }
+    }
+
+    /// A car at town speed throws the person it hits: up into the air and
+    /// some metres on in the car's direction, turning over, then sliding to a
+    /// stop and lying flat, rather than tipping over stiffly on the spot.
+    #[test]
+    fn a_car_throws_a_body_that_flies_tumbles_and_lies_still() {
+        let n = net(vec![straight(300.0, true)]);
+        for (speed, health) in [(14.0f32, 400.0f32), (14.0, 100.0), (22.0, 100.0), (7.0, 400.0)] {
+            let mut peds = vec![placed(0, 100.0, true, 1, false)];
+            peds[0].off = 0.0;
+            peds[0].health = health;
+            let mut car = cars::placed(0, 97.6, speed, 0, [0.5; 3]);
+            car.v = speed;
+            step(&n, &mut peds, 1.0 / 60.0, up(), &[car], &[], None, &[], 1, Vec3::ZERO);
+            assert!(peds[0].tumble.is_some(), "{speed} m/s: the body was not thrown");
+            let start = pose(&n, &peds[0], up()).unwrap().pos;
+            let (mut high, mut turned, mut lay, mut rest_at) = (0.0f32, 0.0f32, 0.0f32, None);
+            alone(&n, &mut peds, 6.0, |p| {
+                let q = pose(&n, p, up()).expect("a pose");
+                assert!(q.pos.is_finite() && q.lift >= 0.0 && q.lift.is_finite());
+                high = high.max(q.lift);
+                turned = turned.max(q.struck.map_or(0.0, |k| k.spin.abs()));
+                if p.tumble.is_some_and(|tb| tb.still()) && rest_at.is_none() {
+                    rest_at = Some(q.pos);
+                    lay = q.lying;
+                }
+            });
+            let p = &peds[0];
+            let q = pose(&n, p, up()).unwrap();
+            let thrown = (rest_at.expect("it came to rest") - start).dot(Vec3::X);
+            if speed > 10.0 {
+                assert!(high > 0.4, "{speed} m/s: it barely left the ground ({high:.2} m)");
+                assert!(thrown > 6.0 && thrown < THROW_MAX + 0.1, "{speed} m/s: thrown {thrown:.1} m");
+            } else {
+                assert!(thrown > 1.0 && thrown < 8.0, "{speed} m/s: thrown {thrown:.1} m");
+            }
+            assert!(turned > 1.2, "{speed} m/s: it never went over ({turned:.2} rad)");
+            assert!(lay > 0.95, "{speed} m/s: drawn lying once still: {lay:.2}");
+            if p.state == State::Dead {
+                let tb = p.tumble.expect("the dead keep their fall");
+                assert!((tb.spin.sin().abs() - 1.0).abs() < 0.01, "{speed} m/s: lies flat: spin {:.2}", tb.spin);
+                assert!(q.lying > 0.95);
+            } else {
+                assert!(matches!(p.state, State::Down | State::Walk | State::Run | State::Flee | State::Idle), "{speed} m/s: {:?}", p.state);
+            }
+        }
+    }
+
+    /// Someone knocked down but not killed lies a moment, gets up through a
+    /// crouch, and walks back onto their pavement line.
+    #[test]
+    fn a_person_knocked_down_gets_up_and_walks_back_to_the_pavement() {
+        let n = net(vec![straight(300.0, true)]);
+        let mut peds = vec![placed(0, 100.0, true, 1, false)];
+        let me = pose(&n, &peds[0], up()).unwrap().pos;
+        let mut ev = Vec::new();
+        hurt(&mut peds[0], 60.0, Cause::Weapon, me - Vec3::X * 10.0, true, &mut ev, me, 6.0, up(), Vec3::ZERO);
+        assert_eq!(peds[0].state, State::Hit);
+        let (mut was_down, mut crouched, mut stood) = (false, false, false);
+        alone(&n, &mut peds, 16.0, |p| {
+            was_down |= p.state == State::Down;
+            if let Some(k) = pose(&n, p, up()).unwrap().struck {
+                crouched |= k.crouch > 0.9;
+                stood |= k.stand > 0.99 && k.spin.abs() < 0.01;
+            }
+        });
+        assert!(was_down && crouched && stood, "down {was_down}, crouched {crouched}, stood {stood}");
+        let p = &peds[0];
+        assert!(p.state.moving() || p.state == State::Idle, "back on their feet: {:?}", p.state);
+        assert!(p.tumble.is_none());
+        assert!(p.push.length() < 0.05, "walked back to the pavement: {:.2} m off", p.push.length());
+    }
+
+    /// Knocked down halfway over a zebra, the body stays where it fell: the
+    /// crossing does not snap it back to the kerb.
+    #[test]
+    fn a_body_hit_on_a_crossing_does_not_jump_to_the_kerb() {
+        let n = net(vec![straight(300.0, true)]);
+        let mut peds = vec![placed(0, 100.0, true, 1, false)];
+        peds[0].cross = Some(Crossing { from: 1, to: -1, t: 0.5, dur: 6.0 });
+        let before = pose(&n, &peds[0], up()).unwrap().pos;
+        let mut ev = Vec::new();
+        hurt(&mut peds[0], 200.0, Cause::Weapon, before - Vec3::Z * 10.0, true, &mut ev, before, 6.0, up(), Vec3::ZERO);
+        alone(&n, &mut peds, 1.0 / 60.0, |_| {});
+        let after = pose(&n, &peds[0], up()).unwrap().pos;
+        assert!((after - before).length() < 0.2, "the body jumped {:.2} m", (after - before).length());
+    }
+
     #[test]
     fn the_weapon_hook_wounds_or_kills_in_front_of_the_shot() {
         let n = net(vec![straight(200.0, true)]);
@@ -1715,6 +2192,92 @@ mod tests {
             assert!(peds[0].s.is_finite());
         }
         assert_eq!(peds[0].path, 1, "it stayed on the first street instead of turning");
+    }
+
+    /// A straight path from `a` to `b` (tile frame, y up).
+    fn between(a: Vec3, b: Vec3, walk: bool) -> Path {
+        let len = (b - a).length();
+        let mut p = straight(len, walk);
+        p.pts = vec![a, b];
+        p.local = vec![[a.x, a.z], [b.x, b.z]];
+        p
+    }
+
+    #[test]
+    fn nobody_jumps_at_a_junction_a_dead_end_or_when_fleeing() {
+        // An L: east along x, then a left turn north along z at the corner,
+        // where it ends. Walkers on both pavements, and gunfire to make
+        // some of them turn and run.
+        let mut a = between(Vec3::ZERO, Vec3::new(120.0, 0.0, 0.0), false);
+        let mut b = between(Vec3::new(120.0, 0.0, 0.0), Vec3::new(120.0, 0.0, 90.0), false);
+        a.nodes = [1, 2];
+        b.nodes = [2, 3];
+        let links = vec![crate::roads::PedLink { path: 0, walk: false, at: 120.0, end: 1 }, crate::roads::PedLink { path: 1, walk: false, at: 0.0, end: 0 }];
+        let n = RoadNet { paths: vec![a, b], ped_nodes: [(2, links)].into_iter().collect(), ..Default::default() };
+        let mut peds: Vec<Ped> = (0..12)
+            .map(|k| {
+                let side = if k % 2 == 0 { 1 } else { -1 };
+                let mut p = placed(k as u32 % 2, 20.0 + k as f32 * 7.0, k % 3 != 0, side, false);
+                p.seed = 100 + k;
+                p.speed = 1.4;
+                p
+            })
+            .collect();
+        let alarm = Alarm { pos: Vec3::new(110.0, 0.0, 30.0), kind: AlarmKind::Gunfire, strength: 1.0 };
+        let dt = 1.0 / 30.0;
+        let mut last: Vec<Option<Vec3>> = peds.iter().map(|p| pose(&n, p, up()).map(|q| q.pos)).collect();
+        let mut turned = 0;
+        for tick in 0..2400 {
+            let alarms = if tick % 300 == 0 { vec![alarm] } else { Vec::new() };
+            let before: Vec<(u32, bool)> = peds.iter().map(|p| (p.path, p.fwd)).collect();
+            step(&n, &mut peds, dt, up(), &[], &[], None, &alarms, tick, Vec3::new(100.0, 0.0, 10.0));
+            for (i, p) in peds.iter().enumerate() {
+                if before[i] != (p.path, p.fwd) {
+                    turned += 1;
+                }
+                let now = pose(&n, p, up()).map(|q| q.pos);
+                if let (Some(a), Some(b)) = (last[i], now) {
+                    // A sprinting body covers under 0.2 m in a frame; nobody
+                    // may cross the street in one.
+                    assert!((b - a).length() < 0.6, "walker {i} jumped {:.2} m at tick {tick} (path {}, fwd {})", (b - a).length(), p.path, p.fwd);
+                }
+                last[i] = now;
+            }
+        }
+        assert!(turned > 5, "the walkers changed paths or turned round: {turned}");
+    }
+
+    #[test]
+    fn turning_round_keeps_the_pavement() {
+        let n = net(vec![straight(100.0, false)]);
+        let mut p = placed(0, 50.0, true, 1, false);
+        let at = pose(&n, &p, up()).unwrap().pos;
+        turn_round(&mut p);
+        assert!(!p.fwd);
+        let now = pose(&n, &p, up()).unwrap().pos;
+        assert!((now - at).length() < 1e-4, "turning round moved them {:.2} m", (now - at).length());
+    }
+
+    #[test]
+    fn a_driver_escapes_from_the_door_onto_the_pavement_and_away() {
+        let n = net(vec![straight(300.0, false)]);
+        // The car on the carriageway at 150 m, its door 2 m off the
+        // centreline; the shooter behind it, back along the road.
+        let door = Vec3::new(150.0, 0.0, 2.0);
+        let threat = Vec3::new(130.0, 0.0, 6.0);
+        let p = escapee(&n, 0, 150.0, door, threat, 77, up()).expect("an escapee on a usable road");
+        assert_eq!(p.state, State::Flee);
+        assert!(p.fwd, "running away from the shooter, along +x");
+        let start = pose(&n, &p, up()).unwrap().pos;
+        assert!((start - door).length() < 0.05, "starts at the door: {start:?}");
+        let mut peds = vec![p];
+        for tick in 0..90 {
+            step(&n, &mut peds, 1.0 / 30.0, up(), &[], &[], None, &[], tick, Vec3::new(150.0, 0.0, 0.0));
+        }
+        let end = pose(&n, &peds[0], up()).unwrap().pos;
+        assert!(end.x > door.x + 6.0, "ran away along the road: {end:?}");
+        assert!(end.z.abs() > door.z.abs() + 1.0, "headed for the pavement: {end:?}");
+        assert!(peds[0].shown && peds[0].rank == 0.0, "never thinned away");
     }
 
     #[test]
